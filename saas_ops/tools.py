@@ -54,7 +54,10 @@ def _get_costs(month: str) -> dict:
 def _compare_months(baseline: str, target: str) -> dict:
     before_kpi, after_kpi = _get_kpis(baseline), _get_kpis(target)
     before_costs, after_costs = _get_costs(baseline), _get_costs(target)
-    if "error" in before_kpi or "error" in after_kpi:
+    if any(
+        "error" in result
+        for result in (before_kpi, after_kpi, before_costs, after_costs)
+    ):
         return {"error": "month_not_found", "baseline": baseline, "target": target}
 
     cost_deltas = {

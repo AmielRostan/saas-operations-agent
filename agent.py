@@ -1,12 +1,17 @@
 """Interactive local Deep Agents assistant (Ollama tool calling required)."""
 
-import os
-
 from deepagents import create_deep_agent
-from langchain.agents.middleware import TodoListMiddleware
-from langchain_ollama import ChatOllama
+from langchain.agents.middleware import (
+    ModelCallLimitMiddleware,
+    TodoListMiddleware,
+    ToolErrorMiddleware,
+)
+from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 
+from saas_ops.llm import build_model
+from saas_ops.planning import TodoGuard, is_reminder, validate_todos
+from saas_ops.react import DEFAULT_QUESTION, recover_input_error, run_investigation
 from saas_ops.tools import ALL_TOOLS
 from saas_ops.workflows import investigate_costs
 
@@ -58,22 +63,67 @@ FINAL RESPONSE:
 """
 
 
-def main() -> None:
-    model = ChatOllama(
-        model=os.getenv("OLLAMA_MODEL", "qwen2.5:7b"),
-        temperature=0,
-    )
-    checkpointer = InMemorySaver()
-    agent = create_deep_agent(
+DATA_TOOLS = {tool.name for tool in ALL_TOOLS}
+
+
+def build_agent(model: BaseChatModel):
+    return create_deep_agent(
         model=model,
         tools=ALL_TOOLS,
         system_prompt=SYSTEM_PROMPT,
-        checkpointer=checkpointer,
-        middleware=[TodoListMiddleware()],
+        checkpointer=InMemorySaver(),
+        middleware=[
+            TodoListMiddleware(),
+            TodoGuard(DATA_TOOLS),
+            ModelCallLimitMiddleware(run_limit=12),
+            ToolErrorMiddleware(recover_input_error),
+        ],
     )
+
+
+def run_investigate_command(model: BaseChatModel, command: str) -> None:
+    parts = command.split(maxsplit=3)
+    if len(parts) < 3 or parts[0] != "/investigate":
+        print("Usage: /investigate YYYY-MM YYYY-MM [question]")
+        return
+
+    print("\n--- Agent-driven investigation (the LLM chooses each tool) ---")
+    try:
+        report = run_investigation(
+            model,
+            parts[1],
+            parts[2],
+            parts[3] if len(parts) == 4 else DEFAULT_QUESTION,
+            emit=lambda line: print(line, flush=True),
+        )
+    except Exception as exc:
+        print(f"Investigation failed: {type(exc).__name__}: {exc}")
+        return
+
+    print("\n--- Verified plan ---")
+    for step in report["plan"]:
+        print(f"[{step['status']}] {step['content']} ({step['evidence']})")
+    for item in report["follow_ups"]:
+        prompted = " after a guard reminder" if item["after_reminder"] else ""
+        print(
+            f"[REACT] {item['tool']} used '{item['value']}', "
+            f"observed in {item['revealed_by']}{prompted}"
+        )
+    print(f"[STATUS] {report['status'].upper()}")
+    for problem in report["problems"]:
+        print(f"[PROBLEM] {problem}")
+    if report["answer"]:
+        print(f"\nAgent: {report['answer']}")
+    print(f"\nLimitation: {report['limitation']}")
+
+
+def main() -> None:
+    model = build_model()
+    agent = build_agent(model)
     config = {
         "configurable": {"thread_id": "saas-operations-session"},
-        "recursion_limit": 20,
+        # Safety net only; ModelCallLimitMiddleware is the real bound.
+        "recursion_limit": 150,
     }
 
     print("SaaS Operations Agent — synthetic metrics, read-only tools (q to quit)")
@@ -86,6 +136,10 @@ def main() -> None:
         if question.lower() in {"q", "quit", "exit"}:
             break
         if not question:
+            continue
+
+        if question.startswith("/investigate"):
+            run_investigate_command(model, question)
             continue
 
         if question.startswith("/costs "):
@@ -112,6 +166,32 @@ def main() -> None:
                     "Largest increase:",
                     report["largest_increase_category"],
                 )
+                anomaly = report["anomaly"]
+
+                if anomaly["requires_investigation"]:
+                    print(
+                        f"[ANOMALY DETECTED] {anomaly['category']} "
+                        f"accounts for {anomaly['contribution_pct']}% "
+                        f"of the total cost increase."
+                    )
+                else:
+                    print("[NO DOMINANT COST ANOMALY]")
+
+                diagnostic = report["diagnostic"]
+
+                if diagnostic:
+                    print("\n--- Additional investigation ---")
+                    print(f"Category: {diagnostic['category']}")
+                    print(
+                        f"Change: ${diagnostic['change_usd']:,.2f} "
+                        f"({diagnostic['change_pct']}%)"
+                    )
+                    print(
+                        f"Share of costs: "
+                        f"{diagnostic['baseline_share_pct']}% -> "
+                        f"{diagnostic['target_share_pct']}%"
+                    )
+                    print(f"Limitation: {diagnostic['limitation']}")
 
             except ValueError as exc:
                 print(f"Investigation failed: {exc}")
@@ -133,6 +213,9 @@ def main() -> None:
                         continue
 
                     for message in state_update.get("messages", []):
+                        if is_reminder(message):
+                            print(f"[GUARD] {message.text}", flush=True)
+
                         for call in getattr(message, "tool_calls", []) or []:
                             print(
                                 f"[TOOL CALL] {call['name']}: {call['args']}",
@@ -147,7 +230,7 @@ def main() -> None:
                             )
 
                     if "todos" in state_update:
-                        for todo in state_update["todos"]:
+                        for todo in state_update["todos"] or []:
                             print(
                                 f"[PLAN] {todo['status']}: {todo['content']}",
                                 flush=True,
@@ -158,16 +241,14 @@ def main() -> None:
 
             todos = state.get("todos", [])
 
-            if todos:
-                incomplete = [todo for todo in todos if todo["status"] != "completed"]
+            problems = validate_todos(todos, state["messages"], DATA_TOOLS)
 
-                if incomplete:
-                    print(
-                        f"\n[PLANNING WARNING] {len(incomplete)} tasks are incomplete."
-                    )
-                else:
-                    print("\n[PLANNING PASSED] All tasks completed.")
-
+            if problems:
+                print("\n[PLANNING FAILED] The plan was not completed:")
+                for problem in problems:
+                    print(f"- {problem}")
+            elif todos:
+                print("\n[PLANNING PASSED] All tasks completed.")
             else:
                 print("\n[PLANNING INFO] No plan was created.")
 

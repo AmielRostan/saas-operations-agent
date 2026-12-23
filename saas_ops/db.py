@@ -2,6 +2,8 @@
 
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "data" / "saas_demo.sqlite3"
@@ -31,14 +33,17 @@ def database_path() -> Path:
     return Path(os.environ.get("SAAS_DB_PATH", str(DEFAULT_DB))).expanduser().resolve()
 
 
-def connect() -> sqlite3.Connection:
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
     path = database_path()
     if not path.exists():
         raise FileNotFoundError(f"Demo database missing: {path}. Run 'python -m saas_ops.db' first.")
     # Database is read-only when used by the agent.
     connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
-    return connection
+    # sqlite3's own context manager commits but never closes the connection.
+    with closing(connection):
+        yield connection
 
 
 def seed_db(path: Path | None = None) -> Path:
@@ -47,7 +52,7 @@ def seed_db(path: Path | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         path.unlink()  # This command explicitly resets synthetic demo data.
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript("""
         CREATE TABLE monthly_kpis (
             month TEXT PRIMARY KEY, signups INTEGER NOT NULL,

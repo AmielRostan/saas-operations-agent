@@ -50,6 +50,30 @@ def investigate_costs(baseline: str, target: str) -> dict:
         raise ValueError("Inconsistent financial data")
 
     category_deltas = comparison["cost_deltas_usd"]
+    if round(sum(category_deltas.values()), 2) != observed_delta:
+        raise ValueError("Cost categories do not match total change")
+    anomaly = identify_cost_anomaly(
+        category_deltas,
+        observed_delta,
+    )
+
+    diagnostic = None
+
+    if anomaly["requires_investigation"]:
+        plan.append(
+            {
+                "content": "Investigate dominant cost category",
+                "status": "in_progress",
+            }
+        )
+
+        diagnostic = investigate_cost_category(
+            baseline,
+            target,
+            anomaly["category"],
+        )
+
+        plan[-1]["status"] = "completed"
 
     if round(sum(category_deltas.values()), 2) != observed_delta:
         raise ValueError("Cost categories do not match total change")
@@ -65,4 +89,74 @@ def investigate_costs(baseline: str, target: str) -> dict:
         "cost_change_usd": observed_delta,
         "cost_deltas_usd": category_deltas,
         "largest_increase_category": comparison["largest_cost_increase_category"],
+        "anomaly": anomaly,
+        "diagnostic": diagnostic,
+    }
+
+
+def identify_cost_anomaly(
+    cost_deltas: dict[str, float],
+    total_change: float,
+    threshold: float = 0.50,
+) -> dict:
+    """Determine whether a cost category needs investigation."""
+
+    if total_change <= 0:
+        return {
+            "requires_investigation": False,
+            "reason": "Total operating costs did not increase.",
+        }
+
+    category = max(cost_deltas, key=cost_deltas.get)
+    increase = cost_deltas[category]
+    contribution = increase / total_change
+
+    return {
+        "requires_investigation": contribution > threshold,
+        "category": category,
+        "increase_usd": increase,
+        "contribution_pct": round(contribution * 100, 2),
+    }
+
+
+def investigate_cost_category(
+    baseline: str,
+    target: str,
+    category: str,
+) -> dict:
+    """Investigate how one cost category changed."""
+
+    before = json.loads(get_cost_breakdown.invoke({"month": baseline}))
+    after = json.loads(get_cost_breakdown.invoke({"month": target}))
+
+    if "error" in before or "error" in after:
+        raise ValueError("Cost data unavailable")
+
+    if category not in before["costs_usd"] or category not in after["costs_usd"]:
+        raise ValueError(f"Unknown category: {category}")
+
+    old_amount = before["costs_usd"][category]
+    new_amount = after["costs_usd"][category]
+
+    absolute_change = round(new_amount - old_amount, 2)
+
+    percentage_change = (
+        round(absolute_change / old_amount * 100, 2) if old_amount != 0 else None
+    )
+
+    return {
+        "category": category,
+        "baseline_month": baseline,
+        "target_month": target,
+        "baseline_usd": old_amount,
+        "target_usd": new_amount,
+        "change_usd": absolute_change,
+        "change_pct": percentage_change,
+        "baseline_share_pct": round(old_amount / before["total_usd"] * 100, 2),
+        "target_share_pct": round(new_amount / after["total_usd"] * 100, 2),
+        "root_cause_confirmed": False,
+        "limitation": (
+            "Monthly cost totals alone cannot establish "
+            "whether usage, model selection, or pricing changed."
+        ),
     }
