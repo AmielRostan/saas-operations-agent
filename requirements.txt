@@ -1,0 +1,4 @@
+deepagents
+langchain-ollama
+langchain-core
+pytest
