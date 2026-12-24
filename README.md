@@ -1,8 +1,74 @@
 # SaaS Operations Agent
 
-A local agentic AI demo that investigates **synthetic SaaS operating metrics** using **Python, Deep Agents, LangChain, Ollama, SQLite and read-only tools**.
+**An end-to-end agentic AI portfolio project for investigating SaaS metrics, coordinating specialized agents, connecting tools through MCP, and requiring human approval before simulated changes.**
 
-**Dataset:** six synthetic months (July–December 2026). No company or customer data.
+Built with **Python, Deep Agents / LangGraph, LangChain, Ollama, SQLite, and the official MCP SDK**. Runs locally against six months of **synthetic data (July–December 2026)**—no real customer or company data.
+
+> **Why this project?** To demonstrate where an LLM can make decisions (planning, tool selection, delegation and proposals) and where deterministic code must remain in control (financial calculations, evidence checks, permissions and execution).
+
+## Highlights
+
+| Capability | What it demonstrates |
+| --- | --- |
+| **ReAct + planning** | The LLM chooses tools based on observations; Python verifies plans and completion. |
+| **Multi-agent orchestration** | A supervisor delegates to Revenue and Cost specialists with isolated context and tools. |
+| **Financial guardrails** | Deterministic checks catch unsupported figures and contradictions between conclusions and evidence. |
+| **Skills** | A financial-analysis `SKILL.md` is loaded on demand and unlocks comparison tools. |
+| **MCP interoperability** | A separate read-only metrics server exposes six tools over JSON-RPC/stdio; tested with both this agent and Claude Code. |
+| **Human in the Loop** | LangGraph `interrupt()` and `Command(resume=...)` pause for approval, with replay protection and an audit trail. |
+| **Memory and harness controls** | Session memory, tool traces, call limits, test doubles and repeatable evaluations. |
+
+### Example finding
+
+For **November → December 2026** in the synthetic dataset, MRR grew by **$600**, but operating costs rose **$792** (including **$710** in AI inference). The simplified operating profit fell **$192**. The agent can identify the anomaly, but **cannot establish its cause** from monthly aggregates alone.
+
+## Quick start (Git Bash / Windows)
+
+**Requires Python 3.11 or newer.** Check with `py -0p`.
+
+```bash
+py -3.11 -m venv .venv
+source .venv/Scripts/activate
+python -m pip install -r requirements.txt
+ollama pull qwen2.5:7b
+python -m saas_ops.db   # creates (or resets) the synthetic database
+python agent.py
+```
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Any Ollama model with tool calling |
+| `OLLAMA_NUM_CTX` | `16384` | Context window; lower it if GPU memory is short |
+| `SAAS_DB_PATH` | `data/saas_demo.sqlite3` | Database location |
+| `SAAS_CONFIG_PATH` | `data/config_demo.sqlite3` | Synthetic configuration that `/approve` can change |
+
+## Example commands
+
+```text
+/costs 2026-11 2026-12
+/investigate 2026-11 2026-12
+/investigate 2026-08 2026-09 Why did operating costs increase?
+/multiagent 2026-11 2026-12
+/multiagent 2026-11 2026-12 Which cost categories changed, and is there an anomaly?
+/multiagent 2026-11 2026-12 What was MRR in December 2026?
+/mcp
+/mcp How did operating profit change from November to December 2026?
+Why did our costs rise from November to December 2026?
+```
+
+```text
+/approve 2026-11 2026-12       # the agent investigates and proposes one change
+/approve demo                  # fixed proposal, without the LLM
+/approve yes ID                # approve exactly what was shown, and apply it
+/approve no ID                 # reject it
+/approve edit ID VALUE         # change the value; needs a new approval
+/approve status                # configuration and pending proposals
+/approve audit                 # audit trail
+```
+
+The configuration keeps its values between sessions. `python -m saas_ops.approval_store` resets it and **erases its audit trail**.
+
+From November to December, costs rose by **$792**, including **$710** from AI inference. The data does **not** show why AI inference costs rose.
 
 ## Six modes
 
@@ -225,6 +291,8 @@ The model works the same way in both cases: it sees a name, a description and a 
 
 To use the server from another MCP client, configure the command `python -m saas_ops.mcp_server`, using the Python of this project's virtual environment and this folder as the working directory.
 
+**Cross-client demonstration:** Claude Code was configured with a project-local `.mcp.json`, discovered the server and successfully called `get_monthly_kpis` and `calculate_profitability`. Its December MRR and November-to-December profit figures matched the local Ollama client's results. The checked-in configuration uses a Windows virtual-environment path; adapt it for other operating systems.
+
 ### Human in the loop
 
 `/approve` lets the agent *propose* one configuration change, but only a person can authorize it. The settings are synthetic: they live in their own SQLite file and control nothing real.
@@ -259,7 +327,7 @@ You: /approve yes P-3f9c2a71
 | --- | --- |
 | Which tools to call while investigating | Limits, evidence and figures, as in `/investigate` |
 | Which setting to change, to what value, and why | Six allowlisted settings and their valid values; the category's costs must have risen; the new value must reduce usage; no invented savings |
-| Nothing after the pause | Who may decide, what was approved, execution and audit |
+| Nothing after the pause | Proposal/approval matching, allowed decisions, execution and audit; **no reviewer authentication** |
 
 No agent has a tool that approves a proposal or writes configuration.
 
@@ -279,54 +347,6 @@ No agent has a tool that approves a proposal or writes configuration.
 - All arithmetic happens in Python tools.
 - `/investigate`, `/multiagent`, `/mcp` and skill-guided chat answers reject `$`, `%`, decimal and three-digit-or-larger figures that no tool returned, even if the model calculated them correctly.
 - Every `/investigate` and `/multiagent` report ends with a fixed statement that monthly totals do not confirm a root cause.
-
-## Setup (Git Bash, Windows)
-
-**Requires Python 3.11 or newer.** Check with `py -0p`.
-
-```bash
-py -3.11 -m venv .venv
-source .venv/Scripts/activate
-python -m pip install -r requirements.txt
-ollama pull qwen2.5:7b
-python -m saas_ops.db   # creates (or resets) the synthetic database
-python agent.py
-```
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `OLLAMA_MODEL` | `qwen2.5:7b` | Any Ollama model with tool calling |
-| `OLLAMA_NUM_CTX` | `16384` | Context window; lower it if GPU memory is short |
-| `SAAS_DB_PATH` | `data/saas_demo.sqlite3` | Database location |
-| `SAAS_CONFIG_PATH` | `data/config_demo.sqlite3` | Synthetic configuration that `/approve` can change |
-
-## Usage
-
-```text
-/costs 2026-11 2026-12
-/investigate 2026-11 2026-12
-/investigate 2026-08 2026-09 Why did operating costs increase?
-/multiagent 2026-11 2026-12
-/multiagent 2026-11 2026-12 Which cost categories changed, and is there an anomaly?
-/multiagent 2026-11 2026-12 What was MRR in December 2026?
-/mcp
-/mcp How did operating profit change from November to December 2026?
-Why did our costs rise from November to December 2026?
-```
-
-```text
-/approve 2026-11 2026-12       # the agent investigates and proposes one change
-/approve demo                  # fixed proposal, without the LLM
-/approve yes ID                # approve exactly what was shown, and apply it
-/approve no ID                 # reject it
-/approve edit ID VALUE         # change the value; needs a new approval
-/approve status                # configuration and pending proposals
-/approve audit                 # audit trail
-```
-
-The configuration keeps its values between sessions. `python -m saas_ops.approval_store` resets it and **erases its audit trail**.
-
-From November to December, costs rose by **$792**, including **$710** from AI inference. The data does **not** show why AI inference costs rose.
 
 ## Tests and evaluation
 
