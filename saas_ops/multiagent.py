@@ -53,13 +53,12 @@ from saas_ops.react import (
     unsupported_figures,
 )
 from saas_ops.tools import (
-    _compare_months,
     calculate_profitability,
     compare_customer_metrics,
     get_cost_breakdown,
     get_monthly_kpis,
 )
-from saas_ops.workflows import identify_cost_anomaly
+from saas_ops.workflows import detect_anomaly
 
 SUPERVISOR = "supervisor"
 SpecialistName = Literal["revenue-agent", "cost-agent"]
@@ -95,21 +94,7 @@ RULES:
 def detect_cost_anomaly(baseline: str, target: str) -> str:
     """Compare total and per-category costs between two YYYY-MM months and check
     whether a single category dominates the increase and needs a closer look."""
-    comparison = _compare_months(baseline, target)
-    if "error" in comparison:
-        return json.dumps(comparison)
-    deltas, change = comparison["cost_deltas_usd"], comparison["cost_change_usd"]
-    return json.dumps(
-        {
-            "baseline": baseline,
-            "target": target,
-            "baseline_costs_usd": comparison["baseline_costs_usd"],
-            "target_costs_usd": comparison["target_costs_usd"],
-            "cost_change_usd": change,
-            "cost_deltas_usd": deltas,
-            "anomaly": identify_cost_anomaly(deltas, change),
-        }
-    )
+    return json.dumps(detect_anomaly(baseline, target))
 
 
 def _results(

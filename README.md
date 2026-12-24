@@ -4,13 +4,14 @@ A local agentic AI demo that investigates **synthetic SaaS operating metrics** u
 
 **Dataset:** six synthetic months (July–December 2026). No company or customer data.
 
-## Four modes
+## Five modes
 
 | Mode | Who chooses the next tool? | Who decides it is finished? |
 | --- | --- | --- |
 | `/costs A B` | Python (fixed sequence and one `if`) | Python |
 | `/investigate A B [question]` | The LLM, after each observation | Python, from tool results |
 | `/multiagent A B [question]` | A supervisor LLM delegates; each specialist LLM chooses its own tools | Python, from the specialists' tool results |
+| `/mcp [question]` | Nothing to choose without a question (fixed demo); otherwise the LLM, using tools discovered over MCP | Python, with the same answer checks |
 | Free chat | The LLM, guided by a skill when one applies | The LLM reports status with `write_todos`; Python validates it and checks skill-guided answers |
 
 `/costs` is a **controlled workflow**. Its anomaly branch reacts to data, but the rule is ordinary code, so it is not presented as ReAct. It is predictable and needs no LLM.
@@ -32,6 +33,8 @@ agent.py (CLI)
   |                       +---------> status verified from tool results
   |
   +-- /multiagent ---> multiagent.py  supervisor -> Revenue / Cost specialists (see below)
+  |
+  +-- /mcp ----------> mcp_client.py ==JSON-RPC over stdio==> mcp_server.py (separate process)
   |
   +-- chat ----------> Deep Agents + write_todos + the same guard + session memory
   |                       +-- skills.py --> skills/financial-analysis/SKILL.md (on demand)
@@ -155,10 +158,73 @@ The unlocked tools are the strongest evidence, because they cannot run unless th
 | Skill | A procedure loaded when a task needs it | `financial-analysis` |
 | Subagent | A separate agent with its own context and tools | `cost-agent` |
 
+### MCP
+
+The Model Context Protocol (MCP) is a standard way for an AI application to discover and call tools that live in another program. Here, `/mcp` makes the agent use the SaaS metrics through a real MCP server instead of importing them.
+
+```text
+agent process                                        server process
+mcp_client.py                                        mcp_server.py
+  start the server ------------------------------->  check that the data is the demo dataset
+  server/discover  ==== JSON-RPC over stdin/out ==>  name, capabilities, protocol version
+  tools/list       ===============================>  six tools with JSON Schemas
+  build the agent's tools from that list
+  tools/call       ===============================>  validate arguments -> metrics -> SQLite (read-only)
+  result           <===============================  structured data or an error
+```
+
+Both sides use the official Python SDK (`mcp`). There is no network port, external service or credential.
+
+```text
+/mcp                                       # fixed demo: discovery, a valid call, an invalid date (no LLM)
+/mcp What was MRR in December 2026?        # the LLM chooses among the discovered tools
+```
+
+**Trace.** `[MCP ->]` and `[MCP <-]` show the JSON-RPC messages that cross the pipe. Repeated protocol metadata (`_meta`) is left out and long messages are shortened.
+
+```text
+[MCP ->] {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}
+[MCP] protocol version 2026-07-28
+[MCP ->] {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+[MCP TOOL] get_monthly_kpis(month)
+[MCP TOOL] calculate_profitability(baseline, target)
+[TOOL CALL] get_monthly_kpis: {'month': '2026-12'}
+[MCP ->] {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_monthly_kpis", "arguments": {"month": "2026-12"}}}
+[MCP <-] {"jsonrpc": "2.0", "id": 3, "result": {"content": [...], "isError": false, "structuredContent": {"month": "2026-12", "mrr_usd": 10100.0, ...}}}
+[STATUS] COMPLETED
+```
+
+`[TOOL CALL]` is the model's decision. The `tools/call` line below it is the protocol message that carries it out.
+
+**MCP compared with normal tool calling**
+
+| | Normal tool calling (other modes) | MCP (`/mcp`) |
+| --- | --- | --- |
+| Where the tool runs | In the agent's process | In a separate server process |
+| How the agent learns about it | Python import | `tools/list` at run time |
+| How it is called | A Python function call | A JSON-RPC `tools/call` message |
+| Who validates the arguments | The agent's code | The server |
+| Who can use it | This project | Any MCP client, in any language |
+
+The model works the same way in both cases: it sees a name, a description and a schema, and asks for a call. MCP changes what happens after that. It is worth the extra process when several applications share the same tools. For one application, a direct import is simpler and faster, which is why the other modes keep it.
+
+**How we know it is real MCP.** The tests include:
+
+- A hand-written client with no SDK sends JSON lines to the server process and gets the right data back.
+- The metric functions and database access are broken inside the agent's process, and `/mcp` still answers. Replacing the protocol call with a Python import makes this test fail.
+
+**Safety**
+
+- The six tools return fixed metrics. None accepts SQL or a file path, and SQLite is opened read-only.
+- The server compares the whole database with the synthetic dataset when it starts and refuses to run if anything differs. It cannot serve production data by mistake.
+- The server process receives basic system variables and `SAAS_DB_PATH`, not API keys. Unexpected errors reach the client without internal details.
+
+To use the server from another MCP client, configure the command `python -m saas_ops.mcp_server`, using the Python of this project's virtual environment and this folder as the working directory.
+
 ### Financial accuracy
 
 - All arithmetic happens in Python tools.
-- `/investigate`, `/multiagent` and skill-guided chat answers reject `$`, `%`, decimal and three-digit-or-larger figures that no tool returned, even if the model calculated them correctly.
+- `/investigate`, `/multiagent`, `/mcp` and skill-guided chat answers reject `$`, `%`, decimal and three-digit-or-larger figures that no tool returned, even if the model calculated them correctly.
 - Every `/investigate` and `/multiagent` report ends with a fixed statement that monthly totals do not confirm a root cause.
 
 ## Setup (Git Bash, Windows)
@@ -189,6 +255,8 @@ python agent.py
 /multiagent 2026-11 2026-12
 /multiagent 2026-11 2026-12 Which cost categories changed, and is there an anomaly?
 /multiagent 2026-11 2026-12 What was MRR in December 2026?
+/mcp
+/mcp How did operating profit change from November to December 2026?
 Why did our costs rise from November to December 2026?
 ```
 
@@ -200,7 +268,7 @@ From November to December, costs rose by **$792**, including **$710** from AI in
 python -m pytest -q
 ```
 
-The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, skill loading and scope, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
+The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, skill loading and scope, MCP communication with a real server process, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
 
 The optional evaluation measures those decisions with the real model:
 
@@ -208,15 +276,16 @@ The optional evaluation measures those decisions with the real model:
 python -m saas_ops.evaluate                          # every /investigate case once
 python -m saas_ops.evaluate --multiagent             # every /multiagent case once
 python -m saas_ops.evaluate --skills                 # skill use in free chat
+python -m saas_ops.evaluate --mcp                    # tool choice and answers over MCP
 python -m saas_ops.evaluate --runs 3                 # pass rates over 3 runs
 python -m saas_ops.evaluate --case hosting_increase  # one case
 ```
 
-For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. For `--skills`, three questions need the skill and three do not, so an agent that always loads it, or never does, fails. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool, picks the wrong specialists or makes the wrong skill choice.
+For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. For `--skills`, three questions need the skill and three do not, so an agent that always loads it, or never does, fails. For `--mcp`, it checks the chosen tool and the answer, including one question that needs no tool. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool, picks the wrong specialists makes the wrong skill choice or gives a wrong answer over MCP.
 
 ## Limitations
 
-- Results depend on the model. The evaluation has three `/investigate`, six `/multiagent` and six skill cases, so it is a smoke test rather than a benchmark.
+- Results depend on the model. The evaluation has three `/investigate`, six `/multiagent`, six skill and five MCP cases, so it is a smoke test rather than a benchmark.
 - The figure check confirms that a number exists in the evidence, not that it is described correctly. Bare integers below 100 are not checked.
 - Causal wording is discouraged by the prompt and countered by the fixed limitation, but it is not validated. Read explanations as hypotheses.
 - In free chat, `qwen2.5:7b` often does the work but never updates `write_todos`, even after two reminders. The CLI then prints `[PLANNING FAILED]` above an answer that may be correct. Use `/investigate` when a verified plan matters.
@@ -225,7 +294,9 @@ For `/investigate`, it reports whether each investigation completed, used the ex
 - The check for retention, churn and satisfaction matches keywords in English and Spanish. It can miss a paraphrase or reject a harmless sentence.
 - Claim checking reads English and some Spanish sentences with rules, not full language understanding. An unusual false profit claim or one split across sentences can be missed, and a true sentence can be sent back for rewording. The printed `Financial check` does not depend on it.
 - A correct conclusion may still appear under "Hypotheses" even though the evidence confirms it.
-- Financial conclusions are checked in `/multiagent` and in skill-guided chat answers. `/investigate` checks only figures.
+- `/mcp` starts a new server process for every command, which adds about two seconds. It has no conversation memory and does not load the skill.
+- MCP standardizes how tools are reached, not how well they are used. The local model can still choose the wrong tool, and the answer checks still matter.
+- Financial conclusions are checked in `/multiagent`, `/mcp` and skill-guided chat answers. `/investigate` checks only figures.
 - All agents use the same local model, so specialization comes from prompts, tools and context. On one GPU, parallel delegation saves little time.
 - Session memory is in-process and is lost on exit. The slash commands do not share it.
 - `/investigate` supports four kinds of evidence. Both `/investigate` and `/multiagent` compare exactly two months.

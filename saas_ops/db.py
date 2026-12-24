@@ -18,7 +18,8 @@ KPIS = [
     (1430, 895, 190, 9500),
     (1500, 930, 202, 10100),
 ]
-# Each row: hosting, AI inference, storage, messaging (USD).
+CATEGORIES = ("hosting", "ai_inference", "storage", "messaging")
+# Each row: one amount per category (USD).
 COSTS = [
     (520, 280, 110, 210),
     (540, 305, 118, 230),
@@ -66,9 +67,28 @@ def seed_db(path: Path | None = None) -> Path:
         """)
         for month, kpi, amounts in zip(MONTHS, KPIS, COSTS):
             conn.execute("INSERT INTO monthly_kpis VALUES (?, ?, ?, ?, ?)", (month, *kpi))
-            for category, amount in zip(("hosting", "ai_inference", "storage", "messaging"), amounts):
+            for category, amount in zip(CATEGORIES, amounts):
                 conn.execute("INSERT INTO monthly_costs VALUES (?, ?, ?)", (month, category, amount))
     return path
+
+
+def is_demo_data() -> bool:
+    """Is this database exactly the synthetic dataset that seed_db creates?"""
+    kpis = [(month, *row) for month, row in zip(MONTHS, KPIS)]
+    costs = [
+        (month, category, amount)
+        for month, amounts in zip(MONTHS, COSTS)
+        for category, amount in zip(CATEGORIES, amounts)
+    ]
+    with connect() as conn:
+        try:
+            stored_kpis = conn.execute("SELECT * FROM monthly_kpis").fetchall()
+            stored_costs = conn.execute("SELECT * FROM monthly_costs").fetchall()
+        except sqlite3.DatabaseError:
+            return False
+    return sorted(map(tuple, stored_kpis)) == sorted(kpis) and sorted(
+        map(tuple, stored_costs)
+    ) == sorted(costs)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ from langchain_core.tools import tool
 
 from saas_ops.db import connect
 
-_MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+MONTH_REGEX = r"^\d{4}-(0[1-9]|1[0-2])$"
+_MONTH_PATTERN = re.compile(MONTH_REGEX)
 
 
 def _validate_month(month: str) -> None:

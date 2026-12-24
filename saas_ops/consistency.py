@@ -251,6 +251,8 @@ _ADVICE = _regex(
 )
 # Words that usually describe something else, such as "met the anomaly threshold".
 _WEAK_COVER = _regex(r"met|meets?|match|justif|adequate|enough|sufficien|suficien")
+# "MRR grew, but the higher costs did not cover this growth" still means revenue.
+_THIS_GROWTH = _regex(r"^\W*(?:this|that|the|such) (?:growth|gains?)\b(?! in\b)")
 _COVERS_AS_SCOPE = _regex(
     r"\b(?:analysis|report|data(?:set)?|evidence|agent|section|summary|period)"
     r"(?: \w+)?\W*$"
@@ -352,7 +354,8 @@ def _coverage_claims(clause: str) -> list[tuple[bool, bool]]:
         # "Higher costs offset the MRR growth" is the opposite of the usual order.
         passive = re.search(r"\b(?:by|por|with)\b", after)
         costs_act = _last(_COST, before) > _last(_REVENUE, before)
-        if costs_act and _REVENUE.search(after) and not passive:
+        revenue_after = _REVENUE.search(after) or _THIS_GROWTH.search(after)
+        if costs_act and revenue_after and not passive:
             covered = not covered
         claims.append((covered, False))
     for pattern, first_is_larger, by_rate in (

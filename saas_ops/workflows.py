@@ -2,7 +2,7 @@
 
 import json
 
-from saas_ops.tools import compare_months, get_cost_breakdown
+from saas_ops.tools import _compare_months, compare_months, get_cost_breakdown
 
 
 def investigate_costs(baseline: str, target: str) -> dict:
@@ -116,6 +116,23 @@ def identify_cost_anomaly(
         "category": category,
         "increase_usd": increase,
         "contribution_pct": round(contribution * 100, 2),
+    }
+
+
+def detect_anomaly(baseline: str, target: str) -> dict:
+    """Compare costs between two months and check whether one category dominates."""
+    comparison = _compare_months(baseline, target)
+    if "error" in comparison:
+        return comparison
+    deltas, change = comparison["cost_deltas_usd"], comparison["cost_change_usd"]
+    return {
+        "baseline": baseline,
+        "target": target,
+        "baseline_costs_usd": comparison["baseline_costs_usd"],
+        "target_costs_usd": comparison["target_costs_usd"],
+        "cost_change_usd": change,
+        "cost_deltas_usd": deltas,
+        "anomaly": identify_cost_anomaly(deltas, change),
     }
 
 

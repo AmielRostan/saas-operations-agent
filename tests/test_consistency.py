@@ -218,6 +218,14 @@ def test_similar_false_claims_are_still_rejected(short, text):
     assert find_contradictions(text, short)
 
 
+def test_costs_covering_this_growth_refers_to_revenue(short, covered):
+    # Found live over MCP: AI inference +$710 did exceed the +$600 in MRR.
+    claim = "While MRR grew by $600, the higher AI inference costs did not cover this growth."
+    assert find_contradictions(claim, short)
+    assert find_contradictions(claim, covered) == {}
+    assert find_contradictions("AI costs were not covered by this growth.", short) == {}
+
+
 def test_profit_margin_is_not_profit():
     # From October to December, profit rose by $417 and the margin fell 7.13 points.
     facts = Financials("a", "b", 1350, 15.43, 933, 67.51, profit=417, margin=-7.13)

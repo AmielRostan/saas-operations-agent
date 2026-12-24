@@ -10,6 +10,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 
 from saas_ops.llm import build_model
+from saas_ops.mcp_client import run_mcp_demo, run_mcp_question
 from saas_ops.multiagent import DEFAULT_QUESTION as DEFAULT_TEAM_QUESTION
 from saas_ops.multiagent import run_multiagent
 from saas_ops.planning import (
@@ -188,6 +189,37 @@ def run_investigate_command(model: BaseChatModel, command: str) -> None:
     print(f"\nLimitation: {report['limitation']}")
 
 
+def run_mcp_command(model: BaseChatModel, command: str) -> None:
+    name, _, question = command.partition(" ")
+    if name != "/mcp":
+        print("Usage: /mcp [question]")
+        return
+
+    def emit(line: str) -> None:
+        print(line, flush=True)
+
+    print("\n--- MCP: tools from a separate server process ---")
+    try:
+        if not question.strip():
+            report = run_mcp_demo(emit)
+            print("\n--- Round trip ---")
+            print(f"Discovered: {', '.join(report['tools'])}")
+            print(f"Valid call: profit change {report['valid']['profit_change_usd']:+} USD")
+            reason = " ".join(report["invalid"].partition(" [type=")[0].split())
+            print(f"Invalid date rejected by the server: {reason}")
+            print(f"[STATUS] {'COMPLETED' if report['ok'] else 'FAILED'}")
+            return
+        report = run_mcp_question(model, question.strip(), emit)
+    except Exception as exc:
+        print(f"MCP failed: {type(exc).__name__}: {exc}")
+        return
+
+    print(f"\n[STATUS] {report['status'].upper()}")
+    for problem in report["problems"]:
+        print(f"[PROBLEM] {problem}")
+    print(f"\nAgent: {report['answer']}")
+
+
 def main() -> None:
     model = build_model()
     agent = build_agent(model)
@@ -215,6 +247,10 @@ def main() -> None:
 
         if question.startswith("/multiagent"):
             run_multiagent_command(model, question)
+            continue
+
+        if question.startswith("/mcp"):
+            run_mcp_command(model, question)
             continue
 
         if question.startswith("/costs "):

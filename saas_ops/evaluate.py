@@ -1,6 +1,6 @@
 """Optional evaluation of LLM-driven behavior. Requires a running Ollama.
 
-Usage: python -m saas_ops.evaluate [--multiagent | --skills] [--runs N] [--case NAME]
+Usage: python -m saas_ops.evaluate [--multiagent | --skills | --mcp] [--runs N] [--case NAME]
 """
 
 import argparse
@@ -12,6 +12,7 @@ from pathlib import Path
 
 from saas_ops.db import seed_db
 from saas_ops.llm import build_model
+from saas_ops.mcp_client import run_mcp_question
 from saas_ops.multiagent import DEFAULT_QUESTION, run_multiagent
 from saas_ops.react import run_investigation
 from saas_ops.skills import (
@@ -112,6 +113,47 @@ SKILL_CASES = {
 }
 
 
+# Every tool is discovered over MCP. The last case needs no tool, so an agent that
+# calls one for every message fails it.
+MCP_CASES = {
+    "single_figure": {
+        "question": "What was MRR in December 2026?",
+        "tools": {"get_monthly_kpis"},
+        "expected": "10,100",
+    },
+    "cost_lookup": {
+        "question": "What were total operating costs in July 2026?",
+        "tools": {"get_cost_breakdown"},
+        "expected": "1,120",
+    },
+    "profit_change": {
+        "question": "How did operating profit change from November to December 2026?",
+        "tools": {"calculate_profitability"},
+        "expected": "192",
+    },
+    "cost_comparison": {
+        "question": "Which cost category grew the most from November to December 2026?",
+        "tools": {"detect_cost_anomaly"},
+        "expected": "inference",
+    },
+    "definition": {
+        "question": "What does MRR stand for?",
+        "tools": set(),
+        "expected": "recurring revenue",
+    },
+}
+
+
+def score_mcp(case: dict, report: dict) -> dict[str, bool]:
+    used = {item.tool for item in report["observations"] if item.result is not None}
+    return {
+        "completed": report["status"] == "completed",
+        "expected_tools": case["tools"] <= used if case["tools"] else not used,
+        "right_answer": case["expected"] in report["answer"].lower(),
+        "no_reminders": report["reminders"] == 0,
+    }
+
+
 def run_skill_case(model, question: str) -> dict:
     """Ask the free-chat agent, which has to discover the skill by itself."""
     from agent import build_agent
@@ -153,7 +195,7 @@ def describe_tools(report: dict) -> str:
         used = " -> ".join(report["skill_tools"]) or "-"
         return f"{used} (skills loaded: {', '.join(report['loaded']) or 'none'})"
     if "delegations" not in report:
-        return " -> ".join(item.tool for item in report["observations"])
+        return " -> ".join(item.tool for item in report["observations"]) or "-"
     parts = [f"supervisor: {', '.join(report['supervisor_tools']) or '-'}"]
     for name, result in report["specialists"].items():
         used = ", ".join(item["tool"] for item in result["evidence"])
@@ -190,12 +232,15 @@ def main() -> int:
     mode.add_argument(
         "--skills", action="store_true", help="evaluate skill use in free chat instead"
     )
+    mode.add_argument("--mcp", action="store_true", help="evaluate /mcp instead")
     args = parser.parse_args()
     cases, run_case, score_case = (
         (MULTIAGENT_CASES, run_multiagent, score_multiagent)
         if args.multiagent
         else (SKILL_CASES, run_skill_case, score_skill)
         if args.skills
+        else (MCP_CASES, run_mcp_question, score_mcp)
+        if args.mcp
         else (CASES, run_investigation, score)
     )
     if args.case and args.case not in cases:
@@ -230,6 +275,7 @@ def main() -> int:
     # Reminders measure autonomy; needing one is not a failed investigation.
     required = totals["completed"] + totals.get("expected_tools", [])
     required += totals.get("right_specialists", []) + totals.get("right_loading", [])
+    required += totals.get("right_answer", [])
     return int(not all(required))
 
 

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "saas-metrics": {
+      "type": "stdio",
+      "command": ".venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "saas_ops.mcp_server"
+      ],
+      "env": {}
+    }
+  }
+}
