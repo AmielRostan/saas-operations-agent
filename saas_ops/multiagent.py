@@ -246,7 +246,7 @@ _UNMEASURED = re.compile(
 _DISCLAIMED = re.compile(
     r"no data|no evidence|not (?:\w+ )?(?:measured|tracked|available|included|known)"
     r"|unmeasured|unknown|cannot|can't|do(?:es)? not (?:\w+ )?(?:measure|include|show"
-    r"|contain|cover|have)|no conclusions?|no (?:se |hay |hubo )?(?:mide|miden|datos"
+    r"|contain|cover|have|provide|offer|give)|no conclusions?|no (?:se |hay |hubo )?(?:mide|miden|datos"
     r"|evidencia|puede|pueden|es posible|incluye|incluyen)|sin datos",
     re.IGNORECASE,
 )

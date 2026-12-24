@@ -11,7 +11,7 @@ A local agentic AI demo that investigates **synthetic SaaS operating metrics** u
 | `/costs A B` | Python (fixed sequence and one `if`) | Python |
 | `/investigate A B [question]` | The LLM, after each observation | Python, from tool results |
 | `/multiagent A B [question]` | A supervisor LLM delegates; each specialist LLM chooses its own tools | Python, from the specialists' tool results |
-| Free chat | The LLM | The LLM reports status with `write_todos`; Python validates it |
+| Free chat | The LLM, guided by a skill when one applies | The LLM reports status with `write_todos`; Python validates it and checks skill-guided answers |
 
 `/costs` is a **controlled workflow**. Its anomaly branch reacts to data, but the rule is ordinary code, so it is not presented as ReAct. It is predictable and needs no LLM.
 
@@ -34,6 +34,7 @@ agent.py (CLI)
   +-- /multiagent ---> multiagent.py  supervisor -> Revenue / Cost specialists (see below)
   |
   +-- chat ----------> Deep Agents + write_todos + the same guard + session memory
+  |                       +-- skills.py --> skills/financial-analysis/SKILL.md (on demand)
   |
   +--> tools.py (all arithmetic) --> SQLite (read-only)
 ```
@@ -115,10 +116,49 @@ Python does constrain the result. It rejects unjustified routing, requires findi
 
 **Budget.** One request uses at most 29 model calls: 3 routing attempts, 8 supervisor calls, and 3 delegations of 6 calls each. A typical full review uses 7 to 11 plus routing.
 
+### Skills
+
+A skill is a written procedure that the agent loads only when it needs it. The Financial Analysis skill lives in [`skills/financial-analysis/SKILL.md`](skills/financial-analysis/SKILL.md). It covers revenue, costs, anomalies, profitability, the limits of the evidence, and the report format. Free chat uses it through Deep Agents' own `SkillsMiddleware`; the other modes do not need it.
+
+**Progressive disclosure**
+
+1. **Discover.** Deep Agents finds the file and shows the model only the skill's name and description.
+2. **Choose.** For each question, the model decides from that description whether a skill applies.
+3. **Load.** Deep Agents adds the full `SKILL.md` to the conversation.
+4. **Unlock.** The four comparison tools listed under `include_tools` in the file become visible. Until then the model cannot see them, and calling one fails.
+
+An unrelated question stops at step 2, so the procedure and its tools take up no context.
+
+**How to tell that a skill was really used.** The trace shows it, and Python derives it from the messages rather than from what the model says:
+
+```text
+[SKILL] selected and loaded /skills/financial-analysis/SKILL.md (1995 characters)
+[TOOL CALL] compare_customer_metrics: {'baseline': '2026-11', 'target': '2026-12'}
+[TOOL CALL] detect_cost_anomaly: {'baseline': '2026-11', 'target': '2026-12'}
+[TOOL CALL] inspect_cost_category: {..., 'category': 'ai_inference'}
+[TOOL CALL] calculate_profitability: {'baseline': '2026-11', 'target': '2026-12'}
+[SKILL USED] financial-analysis
+Skill tools: compare_customer_metrics -> detect_cost_anomaly -> ...
+[SKILL CHECK PASSED]
+```
+
+The unlocked tools are the strongest evidence, because they cannot run unless the file was loaded. The final check confirms that the procedure was followed and applies the figure and consistency rules described below. Problems are sent back at most twice, then printed as `[SKILL PROBLEM]`. A conclusion that still contradicts the evidence is replaced with `[withheld: ...]`.
+
+**Why the choice is a separate step.** Deep Agents normally expects the model to notice a matching skill and call `read_file` on it. `qwen2.5:7b` rarely does. On eight comparison questions it opened the skill for none with the default prompt, and for at most three after rewording. It looked up both months and did the subtraction itself. Asking the same model one small question ("does this message need one of these skills?") matched 10 of 11 comparison questions and none of 11 unrelated ones. Its choice is loaded through `pinned_skills`, a standard Deep Agents feature. The model can still open a skill with `read_file`, and a stronger model may not need the extra step.
+
+**Scope.** The agent can read only the `skills/` folder, and cannot change it. To add a skill, create `skills/<name>/SKILL.md`. If it unlocks tools, add them to `SKILL_TOOLS` in [`skills.py`](saas_ops/skills.py).
+
+| | What it is | Example here |
+| --- | --- | --- |
+| Tool | Code that does one thing and returns data | `detect_cost_anomaly` |
+| Prompt | Instructions that are always present | "Never invent metrics" |
+| Skill | A procedure loaded when a task needs it | `financial-analysis` |
+| Subagent | A separate agent with its own context and tools | `cost-agent` |
+
 ### Financial accuracy
 
 - All arithmetic happens in Python tools.
-- `/investigate` and `/multiagent` reject `$`, `%`, decimal and three-digit-or-larger figures that no tool returned, even if the model calculated them correctly.
+- `/investigate`, `/multiagent` and skill-guided chat answers reject `$`, `%`, decimal and three-digit-or-larger figures that no tool returned, even if the model calculated them correctly.
 - Every `/investigate` and `/multiagent` report ends with a fixed statement that monthly totals do not confirm a root cause.
 
 ## Setup (Git Bash, Windows)
@@ -160,30 +200,32 @@ From November to December, costs rose by **$792**, including **$710** from AI in
 python -m pytest -q
 ```
 
-The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
+The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, skill loading and scope, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
 
 The optional evaluation measures those decisions with the real model:
 
 ```bash
 python -m saas_ops.evaluate                          # every /investigate case once
 python -m saas_ops.evaluate --multiagent             # every /multiagent case once
+python -m saas_ops.evaluate --skills                 # skill use in free chat
 python -m saas_ops.evaluate --runs 3                 # pass rates over 3 runs
 python -m saas_ops.evaluate --case hosting_increase  # one case
 ```
 
-For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool or picks the wrong specialists.
+For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. For `--skills`, three questions need the skill and three do not, so an agent that always loads it, or never does, fails. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool, picks the wrong specialists or makes the wrong skill choice.
 
 ## Limitations
 
-- Results depend on the model. The evaluation has three `/investigate` and six `/multiagent` cases, so it is a smoke test rather than a benchmark.
+- Results depend on the model. The evaluation has three `/investigate`, six `/multiagent` and six skill cases, so it is a smoke test rather than a benchmark.
 - The figure check confirms that a number exists in the evidence, not that it is described correctly. Bare integers below 100 are not checked.
 - Causal wording is discouraged by the prompt and countered by the fixed limitation, but it is not validated. Read explanations as hypotheses.
 - In free chat, `qwen2.5:7b` often does the work but never updates `write_todos`, even after two reminders. The CLI then prints `[PLANNING FAILED]` above an answer that may be correct. Use `/investigate` when a verified plan matters.
-- In free chat, task completion is still self-reported. The validator checks that a data tool succeeded, not that every task was done, and it does not check figures.
+- In free chat, task completion is still self-reported. The validator checks that a data tool succeeded, not that every task was done.
+- The skill choice can be wrong. If the model skips the skill, free chat answers from single-month lookups, and its figures and conclusions are not checked. The CLI prints `[SKILL INFO] No skill was used.`
 - The check for retention, churn and satisfaction matches keywords in English and Spanish. It can miss a paraphrase or reject a harmless sentence.
 - Claim checking reads English and some Spanish sentences with rules, not full language understanding. An unusual false profit claim or one split across sentences can be missed, and a true sentence can be sent back for rewording. The printed `Financial check` does not depend on it.
 - A correct conclusion may still appear under "Hypotheses" even though the evidence confirms it.
-- Financial conclusions are checked only in `/multiagent`. `/investigate` checks figures, and free chat checks neither.
+- Financial conclusions are checked in `/multiagent` and in skill-guided chat answers. `/investigate` checks only figures.
 - All agents use the same local model, so specialization comes from prompts, tools and context. On one GPU, parallel delegation saves little time.
 - Session memory is in-process and is lost on exit. The slash commands do not share it.
 - `/investigate` supports four kinds of evidence. Both `/investigate` and `/multiagent` compare exactly two months.

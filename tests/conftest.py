@@ -4,6 +4,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
 from saas_ops.db import seed_db
+from saas_ops.skills import NO_SKILL, SkillChoice
 
 
 @pytest.fixture
@@ -24,6 +25,8 @@ class ScriptedModel(GenericFakeChatModel):
 
     def with_structured_output(self, schema, **kwargs):
         def next_plan(prompt):
+            if schema is SkillChoice and not self.plans:
+                return SkillChoice(reason="Not scripted", skill=NO_SKILL)
             self.planner_prompts.append(prompt)
             plan = self.plans.pop(0)
             if isinstance(plan, Exception):

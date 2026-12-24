@@ -197,7 +197,9 @@ _COST = _regex(
     + "|".join(CATEGORY_PATTERNS.values())
 )
 _PROFIT = _regex(
-    r"\b(?:profits?|profitability|bottom[- ]line|margins?|earnings"
+    # "Profit margin" is one metric; profit can rise while the margin falls.
+    r"\b(?:(?:profit|operating) margins?|m[aá]rgen(?:es)? de (?:ganancia|beneficio|utilidad)"
+    r"|profits?|profitability|bottom[- ]line|margins?|earnings"
     r"|rentabilidad|ganancias?|beneficios?|utilidad(?:es)?|m[aá]rgen(?:es)?)\b"
 )
 _MARGIN = _regex(r"margin|m[aá]rgen")
@@ -254,6 +256,21 @@ _COVERS_AS_SCOPE = _regex(
     r"(?: \w+)?\W*$"
 )
 _ABOUT_EVIDENCE = _regex(r"^\W*(?:\w+ )?(?:data|evidence|information|detail|context)\b")
+
+# "The data does not explain the factors behind MRR or cost changes" is a limitation.
+_UNEXPLAINED = _regex(
+    r"\b(?:not|cannot) (?:\w+ )?(?:explain|indicate|show|reveal|tell|provide|identify"
+    r"|specify|determine|establish|confirm)\b.*"
+    r"\b(?:causes?|causing|factors?|reasons?|why|drivers?|explanations?)\b"
+)
+_SUGGESTION = _regex(
+    r"\b(?:company|business|team|you|we) (?:can|could) (?:\w+ )?"
+    r"(?:manage|control|reduce|cut|lower|optimi[sz]e|improve|maintain|protect|increase)\b"
+    r".*?(?=,|\band\b|$)"
+)
+_BARE_VERB = _regex(r"^\W*(?:maintain|improve|increase|protect|preserve|restore|boost)\b")
+# A bold heading such as "**Coverage of costs:** MRR growth did not cover them."
+_LABEL = re.compile(r"^\W*\*\*[^*\n]+?(?::\*\*|\*\*:)\s*")
 
 _UP = _regex(
     r"\b(?:increas\w+|improv\w+|r[io]se[ns]?|rising|gr[eo]w\w*|growth|gain\w*|up|higher"
@@ -393,7 +410,8 @@ def _coverage_error(
             _COVERS_AS_SCOPE.search(clause[: match.start()])
             for match in _COVER.finditer(clause)
         )
-        if related and not scope and not _PROFIT.search(clause) and not _only_describes_changes(clause):
+        unexplained = _UNEXPLAINED.search(clause)
+        if related and not scope and not unexplained and not _PROFIT.search(clause) and not _only_describes_changes(clause):
             # Fail closed: no list of phrases is complete.
             return (
                 "It relates revenue to costs in a way that cannot be verified; say "
@@ -503,9 +521,20 @@ def find_contradictions(text: str, facts: Financials) -> dict[str, str]:
                 continue
             # "Did MRR cover the costs? No." makes the negated claim.
             claim = ("not " if _NO.search(reply) else "") + sentence.rstrip("?")
+        # A heading names the topic if the text after it makes the actual claim.
+        body = _LABEL.sub("", claim)
+        if _coverage_claims(body):
+            claim = body
+        suggested = False
         for clause in _CLAUSE.split(claim):
-            if not clause or not clause.strip() or _ADVICE.search(clause):
+            if not clause or not clause.strip():
                 continue
+            # "You can cut costs and maintain profitability" is one suggestion.
+            if _ADVICE.search(clause) or (suggested and _BARE_VERB.search(clause)):
+                continue
+            # Only the suggestion itself is skipped; the rest may still be a claim.
+            suggested = bool(_SUGGESTION.search(clause))
+            clause = _SUGGESTION.sub(" ", clause)
             reason = _coverage_error(clause, claim, facts, previous) or _profit_error(
                 clause, facts
             )

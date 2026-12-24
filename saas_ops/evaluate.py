@@ -1,6 +1,6 @@
 """Optional evaluation of LLM-driven behavior. Requires a running Ollama.
 
-Usage: python -m saas_ops.evaluate [--multiagent] [--runs N] [--case NAME]
+Usage: python -m saas_ops.evaluate [--multiagent | --skills] [--runs N] [--case NAME]
 """
 
 import argparse
@@ -14,6 +14,11 @@ from saas_ops.db import seed_db
 from saas_ops.llm import build_model
 from saas_ops.multiagent import DEFAULT_QUESTION, run_multiagent
 from saas_ops.react import run_investigation
+from saas_ops.skills import (
+    loaded_skills,
+    skill_problems,
+    skill_tools_used,
+)
 
 # The expected category differs between cost cases, so a model that always inspects
 # the same category fails one of them.
@@ -82,6 +87,57 @@ MULTIAGENT_CASES = {
 }
 
 
+# Positive cases need the skill. Negative cases do not, so an agent that always loads
+# it, or never does, fails half of them.
+SKILL_CASES = {
+    "cost_increase": {
+        "question": "Why did our costs rise from November to December 2026?",
+        "skill": True,
+    },
+    "coverage": {
+        "question": "Did revenue growth cover the higher AI inference costs between "
+        "2026-11 and 2026-12?",
+        "skill": True,
+    },
+    "profitability": {
+        "question": "How did profitability change from July to August 2026?",
+        "skill": True,
+    },
+    "single_figure": {"question": "What was MRR in December 2026?", "skill": False},
+    "definition": {"question": "What does MRR stand for?", "skill": False},
+    "unrelated": {
+        "question": "Write a one-sentence welcome message for a new customer.",
+        "skill": False,
+    },
+}
+
+
+def run_skill_case(model, question: str) -> dict:
+    """Ask the free-chat agent, which has to discover the skill by itself."""
+    from agent import build_agent
+
+    state = build_agent(model).invoke(
+        {"messages": [{"role": "user", "content": question}]},
+        {"configurable": {"thread_id": "evaluation"}, "recursion_limit": 150},
+    )
+    messages = state["messages"]
+    return {
+        "loaded": loaded_skills(messages),
+        "skill_tools": skill_tools_used(messages),
+        "problems": skill_problems(messages),
+    }
+
+
+def score_skill(case: dict, report: dict) -> dict[str, bool]:
+    checks = {
+        "right_loading": bool(report["loaded"]) == case["skill"],
+        "completed": not report["problems"],
+    }
+    if case["skill"]:
+        checks["skill_tools_used"] = bool(report["skill_tools"])
+    return checks
+
+
 def score_multiagent(case: dict, report: dict) -> dict[str, bool]:
     return {
         "completed": report["status"] == "completed",
@@ -93,6 +149,9 @@ def score_multiagent(case: dict, report: dict) -> dict[str, bool]:
 
 
 def describe_tools(report: dict) -> str:
+    if "loaded" in report:
+        used = " -> ".join(report["skill_tools"]) or "-"
+        return f"{used} (skills loaded: {', '.join(report['loaded']) or 'none'})"
     if "delegations" not in report:
         return " -> ".join(item.tool for item in report["observations"])
     parts = [f"supervisor: {', '.join(report['supervisor_tools']) or '-'}"]
@@ -124,13 +183,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=1, help="repetitions per case")
     parser.add_argument("--case", help="run a single case")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--multiagent", action="store_true", help="evaluate /multiagent instead"
+    )
+    mode.add_argument(
+        "--skills", action="store_true", help="evaluate skill use in free chat instead"
     )
     args = parser.parse_args()
     cases, run_case, score_case = (
         (MULTIAGENT_CASES, run_multiagent, score_multiagent)
         if args.multiagent
+        else (SKILL_CASES, run_skill_case, score_skill)
+        if args.skills
         else (CASES, run_investigation, score)
     )
     if args.case and args.case not in cases:
@@ -148,7 +213,7 @@ def main() -> int:
             case = cases[name]
             for run in range(1, args.runs + 1):
                 started = time.perf_counter()
-                report = run_case(model, *case["months"], case["question"])
+                report = run_case(model, *case.get("months", ()), case["question"])
                 checks = score_case(case, report)
                 for check, passed in checks.items():
                     totals.setdefault(check, []).append(passed)
@@ -164,7 +229,8 @@ def main() -> int:
         print(f"{check}: {sum(results)}/{len(results)}")
     # Reminders measure autonomy; needing one is not a failed investigation.
     required = totals["completed"] + totals.get("expected_tools", [])
-    return int(not all(required + totals.get("right_specialists", [])))
+    required += totals.get("right_specialists", []) + totals.get("right_loading", [])
+    return int(not all(required))
 
 
 if __name__ == "__main__":

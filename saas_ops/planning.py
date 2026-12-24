@@ -120,10 +120,23 @@ def is_reminder(message: AnyMessage) -> bool:
     return isinstance(message, HumanMessage) and message.name == REMINDER_NAME
 
 
+def is_pinned_skill(message: AnyMessage) -> bool:
+    """Deep Agents delivers a pinned SKILL.md as a HumanMessage."""
+    return message.additional_kwargs.get("lc_source") == "pinned_skill"
+
+
+def is_user_message(message: AnyMessage) -> bool:
+    return (
+        isinstance(message, HumanMessage)
+        and not is_reminder(message)
+        and not is_pinned_skill(message)
+    )
+
+
 def current_run(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Messages since the last real user message (guard reminders do not count)."""
+    """Messages since the last real user message, ignoring reminders and skills."""
     for index in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[index], HumanMessage) and not is_reminder(messages[index]):
+        if is_user_message(messages[index]):
             return list(messages[index:])
     return list(messages)
 

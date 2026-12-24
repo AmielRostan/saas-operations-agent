@@ -62,8 +62,8 @@ def test_create_plan_fails_after_bounded_attempts(scripted):
 
 def test_validate_todos():
     question = HumanMessage("Why?")
-    evidence = ToolMessage("{}", name="compare_months", tool_call_id="1")
-    failed = ToolMessage('{"error": "x"}', name="compare_months", tool_call_id="1")
+    evidence = ToolMessage("{}", name="get_cost_breakdown", tool_call_id="1")
+    failed = ToolMessage('{"error": "x"}', name="get_cost_breakdown", tool_call_id="1")
     done = [todo("Compare", "completed")]
 
     def check(todos, *messages):
@@ -92,7 +92,7 @@ def test_chat_guard_recovers_an_unfinished_plan(db_path, scripted):
         scripted(
             [("write_todos", {"todos": [todo("Compare", "in_progress")]})],
             "Premature answer",
-            [("compare_months", MONTHS)],
+            [("get_cost_breakdown", {"month": "2026-12"})],
             [("write_todos", {"todos": [todo("Compare", "completed")]})],
             "Costs rose by $792.",
         )
@@ -120,7 +120,7 @@ def test_chat_guard_is_bounded_and_failure_stays_visible(db_path, scripted):
 def test_chat_does_not_reuse_the_previous_plan(db_path, scripted):
     agent = build_agent(
         scripted(
-            [("compare_months", MONTHS)],
+            [("get_cost_breakdown", {"month": "2026-12"})],
             [("write_todos", {"todos": [todo("Compare", "completed")]})],
             "Costs rose.",
             "Hello!",

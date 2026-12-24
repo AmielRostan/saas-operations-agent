@@ -12,9 +12,28 @@ from langgraph.checkpoint.memory import InMemorySaver
 from saas_ops.llm import build_model
 from saas_ops.multiagent import DEFAULT_QUESTION as DEFAULT_TEAM_QUESTION
 from saas_ops.multiagent import run_multiagent
-from saas_ops.planning import TodoGuard, is_reminder, validate_todos
+from saas_ops.planning import (
+    TodoGuard,
+    current_run,
+    is_pinned_skill,
+    is_reminder,
+    validate_todos,
+)
 from saas_ops.react import DEFAULT_QUESTION, recover_input_error, run_investigation
-from saas_ops.tools import ALL_TOOLS
+from saas_ops.skills import (
+    LOOKUP_TOOLS,
+    SKILL_PERMISSIONS,
+    SKILL_TOOLS,
+    SkillGuard,
+    SkillSelector,
+    build_backend,
+    build_skills_middleware,
+    checked_answer,
+    loaded_skills,
+    skill_name,
+    skill_problems,
+    skill_tools_used,
+)
 from saas_ops.workflows import investigate_costs
 
 SYSTEM_PROMPT = """You are a SaaS Operations Analyst working
@@ -30,17 +49,9 @@ RULES:
 - If data is insufficient, explain what is missing.
 - Reply in the user's language.
 
-FINANCIAL ANALYSIS:
-- Use calculate_profitability for profit and margin questions.
-- Use compare_months for month-over-month changes.
-- Inspect KPIs and cost breakdowns when necessary.
-- Do not recalculate values already provided by tools.
-- Recorded operating profit is not full accounting profit.
-- Only calculate financial metrics relevant to the question.
-- Never perform financial arithmetic manually if a tool
-  can provide the result.
-- If you include profitability metrics in your answer,
-  you must first call calculate_profitability.
+COMPARISONS:
+- Never compare months with your own arithmetic. Skills
+  provide the tools for that.
 
 
 PLANNING:
@@ -65,22 +76,45 @@ FINAL RESPONSE:
 """
 
 
-DATA_TOOLS = {tool.name for tool in ALL_TOOLS}
+DATA_TOOLS = {tool.name for tool in [*LOOKUP_TOOLS, *SKILL_TOOLS]}
 
 
 def build_agent(model: BaseChatModel):
+    backend = build_backend()
     return create_deep_agent(
         model=model,
-        tools=ALL_TOOLS,
+        tools=LOOKUP_TOOLS,
         system_prompt=SYSTEM_PROMPT,
         checkpointer=InMemorySaver(),
+        backend=backend,
+        permissions=SKILL_PERMISSIONS,
         middleware=[
+            build_skills_middleware(backend),
+            SkillSelector(model),
             TodoListMiddleware(),
             TodoGuard(DATA_TOOLS),
+            SkillGuard(),
             ModelCallLimitMiddleware(run_limit=12),
             ToolErrorMiddleware(recover_input_error),
         ],
     )
+
+
+def print_skill_usage(messages: list) -> None:
+    run = current_run(messages)
+    tools = skill_tools_used(run)
+    loaded = loaded_skills(run)
+    used = bool(loaded or tools)
+    if used:
+        print(f"\n[SKILL USED] {', '.join(loaded) or 'loaded in an earlier turn'}")
+        print(f"Skill tools: {' -> '.join(tools) or 'none'}")
+    else:
+        print("\n[SKILL INFO] No skill was used.")
+    problems = skill_problems(messages)
+    for problem in problems:
+        print(f"[SKILL PROBLEM] {problem}")
+    if used and not problems:
+        print("[SKILL CHECK PASSED]")
 
 
 def parse_command(command: str, name: str, default: str) -> tuple[str, str, str] | None:
@@ -256,12 +290,21 @@ def main() -> None:
                     for message in state_update.get("messages", []):
                         if is_reminder(message):
                             print(f"[GUARD] {message.text}", flush=True)
+                        elif is_pinned_skill(message):
+                            skill = message.additional_kwargs["skill"]
+                            print(
+                                f"[SKILL] selected and loaded {skill['path']} "
+                                f"({len(message.text)} characters)",
+                                flush=True,
+                            )
 
                         for call in getattr(message, "tool_calls", []) or []:
                             print(
                                 f"[TOOL CALL] {call['name']}: {call['args']}",
                                 flush=True,
                             )
+                            if skill := skill_name(call):
+                                print(f"[SKILL] reading {skill}", flush=True)
 
                         if getattr(message, "type", None) == "tool":
                             print(
@@ -278,7 +321,7 @@ def main() -> None:
                             )
 
             state = agent.get_state(config).values
-            answer = state["messages"][-1].content
+            answer = checked_answer(state["messages"])
 
             todos = state.get("todos", [])
 
@@ -292,6 +335,8 @@ def main() -> None:
                 print("\n[PLANNING PASSED] All tasks completed.")
             else:
                 print("\n[PLANNING INFO] No plan was created.")
+
+            print_skill_usage(state["messages"])
 
             print(f"\nAgent: {answer}")
 

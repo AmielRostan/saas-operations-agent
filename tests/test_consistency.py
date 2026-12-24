@@ -15,6 +15,7 @@ from saas_ops.multiagent import (
     DelegationPlan,
     detect_cost_anomaly,
     run_multiagent,
+    unsupported_topics,
 )
 from saas_ops.tools import _calculate_profitability, _compare_customer_metrics
 
@@ -180,6 +181,57 @@ def test_profit_direction(short, claim, false):
 )
 def test_neutral_statements_are_not_claims(short, text):
     assert find_contradictions(text, short) == {}
+
+
+# Found live while evaluating the skill: honest statements that were sent back.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- The data does not provide insights into the factors causing the changes in "
+        "MRR or AI inference costs.",
+        "- **Revenue Growth Covered Cost Increase:** The MRR growth of $600 did not "
+        "cover the $792 increase in total costs.",
+        "The changes in costs and revenue do not indicate the underlying reasons for "
+        "the changes, such as usage or pricing.",
+        "By addressing these areas, the company can better manage its costs and "
+        "maintain profitability.",
+    ],
+)
+def test_honest_limitations_headings_and_advice_are_accepted(short, text):
+    assert find_contradictions(text, short) == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The data shows why MRR bridges the gap in AI inference costs.",
+        "The data does not explain why, but MRR growth covered the AI costs.",
+        "**Revenue Growth Covered Cost Increase:** MRR rose by $600.",
+        "Reports do not explain the reasons, yet MRR bridges the gap in AI costs.",
+        "**Coverage:** MRR growth covered the cost increase.",
+        "By adding customers, we maintained profitability.",
+        "You can cut hosting and profitability improved.",
+        "You can see that MRR growth covered the AI costs.",
+    ],
+)
+def test_similar_false_claims_are_still_rejected(short, text):
+    assert find_contradictions(text, short)
+
+
+def test_profit_margin_is_not_profit():
+    # From October to December, profit rose by $417 and the margin fell 7.13 points.
+    facts = Financials("a", "b", 1350, 15.43, 933, 67.51, profit=417, margin=-7.13)
+
+    assert find_contradictions("AI costs caused a decrease in the profit margin.", facts) == {}
+    assert find_contradictions("Operating profit rose, but the profit margin fell.", facts) == {}
+    assert find_contradictions("The profit margin improved.", facts)
+    assert find_contradictions("Operating profit fell.", facts)
+
+
+def test_saying_that_retention_is_not_in_the_data_is_accepted():
+    text = "The data does not provide insights into retention or churn."
+    assert unsupported_topics(text) == []
+    assert unsupported_topics("Retention improved.") == ["Retention improved."]
 
 
 def test_conflicting_evidence_is_reported():
