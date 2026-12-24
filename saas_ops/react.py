@@ -183,8 +183,12 @@ _NUMBER = re.compile(r"(\$\s?)?(?<![\w.])(\d+(?:,\d{3})*(?:\.\d+)?)(\s?%)?")
 _MONTH = re.compile(r"\b\d{4}-\d{2}\b")
 
 
-def unsupported_figures(answer: str, observations: Sequence[Observation]) -> list[str]:
+def unsupported_figures(
+    answer: str, observations: Sequence[Observation], calculated: Sequence[float] = ()
+) -> list[str]:
     """Figures in the answer that no tool returned (allowing for rounding).
+
+    `calculated` holds extra figures that Python derived from the evidence.
 
     Small bare integers and years are skipped: they are usually list numbers or dates.
     """
@@ -192,11 +196,14 @@ def unsupported_figures(answer: str, observations: Sequence[Observation]) -> lis
     def numbers(value: object) -> list[float]:
         if isinstance(value, dict):
             return [n for child in value.values() for n in numbers(child)]
+        if isinstance(value, list):
+            return [n for child in value for n in numbers(child)]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return [abs(float(value))]
         return []
 
     known = [n for item in observations for n in numbers(item.result)]
+    known += calculated
     years = {month[:4] for item in observations for month in _MONTH.findall(item.content)}
     unsupported = []
     for match in _NUMBER.finditer(_MONTH.sub(" ", answer)):
@@ -237,7 +244,7 @@ def find_problems(
     return problems
 
 
-def _trace_message(message: AnyMessage, emit: Callable[[str], None]) -> None:
+def trace_message(message: AnyMessage, emit: Callable[[str], None]) -> None:
     if is_reminder(message):
         emit(f"[GUARD] {message.text}")
     elif isinstance(message, AIMessage):
@@ -245,6 +252,15 @@ def _trace_message(message: AnyMessage, emit: Callable[[str], None]) -> None:
             emit(f"[TOOL CALL] {call['name']}: {call['args']}")
     elif isinstance(message, ToolMessage):
         emit(f"[OBSERVATION] {message.name}: {str(message.content)[:500]}")
+
+
+def check_months(baseline: str, target: str) -> None:
+    """Reject impossible requests before spending any model calls."""
+    if baseline == target:
+        raise ValueError("Choose two different months")
+    for month in (baseline, target):
+        if "error" in _get_kpis(month) or "error" in _get_costs(month):
+            raise ValueError(f"No data for {month}")
 
 
 def run_investigation(
@@ -255,11 +271,7 @@ def run_investigation(
     emit: Callable[[str], None] = lambda line: None,
 ) -> dict:
     """Plan, let the LLM investigate, and report a status verified by Python."""
-    if baseline == target:
-        raise ValueError("Choose two different months")
-    for month in (baseline, target):
-        if "error" in _get_kpis(month) or "error" in _get_costs(month):
-            raise ValueError(f"No data for {month}")
+    check_months(baseline, target)
 
     request = f"{question}\nBaseline month: {baseline}. Target month: {target}."
     report = {
@@ -307,7 +319,7 @@ def run_investigation(
             for state_update in update.values():
                 for message in (state_update or {}).get("messages", []):
                     messages.append(message)
-                    _trace_message(message, emit)
+                    trace_message(message, emit)
     except ModelCallLimitExceededError:
         limit_problem = [f"Stopped after {MAX_MODEL_CALLS} model calls."]
 

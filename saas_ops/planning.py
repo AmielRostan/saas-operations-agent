@@ -4,7 +4,7 @@ Models propose plans; Python decides whether a plan is valid and whether it fini
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeVar, get_args
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.agents.middleware.todo import PlanningState
@@ -26,6 +26,8 @@ EVIDENCE_DESCRIPTIONS: dict[str, str] = {
     "profitability": "operating profit and margin for both months",
     "customer_metrics": "signups, activation, paying customers and MRR for each month",
 }
+
+PlanT = TypeVar("PlanT", bound=BaseModel)
 
 MIN_STEPS, MAX_STEPS = 2, 4
 MAX_PLAN_ATTEMPTS = 3
@@ -67,20 +69,14 @@ def validate_plan(plan: InvestigationPlan) -> list[str]:
     return errors
 
 
-def create_plan(model: BaseChatModel, request: str) -> InvestigationPlan:
-    """Ask the model for a schema-constrained plan, retrying with validation errors."""
-    catalog = "\n".join(
-        f"- {kind}: {EVIDENCE_DESCRIPTIONS[kind]}" for kind in get_args(Evidence)
-    )
-    prompt = (
-        f"Plan a short SaaS operations investigation in {MIN_STEPS} to {MAX_STEPS} "
-        "ordered steps. Each step has a goal and one kind of evidence it needs. "
-        "Use each kind of evidence at most once. "
-        "Include only evidence relevant to the request. To explain a cost change, "
-        "the category with the largest increase must be examined in detail.\n\n"
-        f"Kinds of evidence:\n{catalog}\n\nRequest: {request}"
-    )
-    planner = model.with_structured_output(InvestigationPlan)
+def request_valid(
+    model: BaseChatModel,
+    schema: type[PlanT],
+    prompt: str,
+    validate: Callable[[PlanT], list[str]],
+) -> PlanT:
+    """Get schema-constrained output, retrying with validation errors as feedback."""
+    planner = model.with_structured_output(schema)
     errors: list[str] = []
     for _ in range(MAX_PLAN_ATTEMPTS):
         feedback = (
@@ -96,12 +92,28 @@ def create_plan(model: BaseChatModel, request: str) -> InvestigationPlan:
         if plan is None:
             errors = ["No plan was returned."]
             continue
-        errors = validate_plan(plan)
+        errors = validate(plan)
         if not errors:
             return plan
     raise PlanningError(
         f"No valid plan after {MAX_PLAN_ATTEMPTS} attempts: {' '.join(errors)}"
     )
+
+
+def create_plan(model: BaseChatModel, request: str) -> InvestigationPlan:
+    """Ask the model for a schema-constrained plan, retrying with validation errors."""
+    catalog = "\n".join(
+        f"- {kind}: {EVIDENCE_DESCRIPTIONS[kind]}" for kind in get_args(Evidence)
+    )
+    prompt = (
+        f"Plan a short SaaS operations investigation in {MIN_STEPS} to {MAX_STEPS} "
+        "ordered steps. Each step has a goal and one kind of evidence it needs. "
+        "Use each kind of evidence at most once. "
+        "Include only evidence relevant to the request. To explain a cost change, "
+        "the category with the largest increase must be examined in detail.\n\n"
+        f"Kinds of evidence:\n{catalog}\n\nRequest: {request}"
+    )
+    return request_valid(model, InvestigationPlan, prompt, validate_plan)
 
 
 def is_reminder(message: AnyMessage) -> bool:
@@ -175,7 +187,8 @@ class CompletionGuard(AgentMiddleware):
         text = (
             "Your work is not finished:\n- "
             + "\n- ".join(problems)
-            + "\nResolve this, then give the complete final answer."
+            + "\nIf evidence is missing, call the tool that provides it before writing "
+            "anything. Then give the complete final answer."
         )
         return {
             "messages": [HumanMessage(text, name=REMINDER_NAME)],

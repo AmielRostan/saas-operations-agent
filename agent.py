@@ -10,6 +10,8 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 
 from saas_ops.llm import build_model
+from saas_ops.multiagent import DEFAULT_QUESTION as DEFAULT_TEAM_QUESTION
+from saas_ops.multiagent import run_multiagent
 from saas_ops.planning import TodoGuard, is_reminder, validate_todos
 from saas_ops.react import DEFAULT_QUESTION, recover_input_error, run_investigation
 from saas_ops.tools import ALL_TOOLS
@@ -81,20 +83,55 @@ def build_agent(model: BaseChatModel):
     )
 
 
-def run_investigate_command(model: BaseChatModel, command: str) -> None:
+def parse_command(command: str, name: str, default: str) -> tuple[str, str, str] | None:
     parts = command.split(maxsplit=3)
-    if len(parts) < 3 or parts[0] != "/investigate":
-        print("Usage: /investigate YYYY-MM YYYY-MM [question]")
+    if len(parts) < 3 or parts[0] != name:
+        print(f"Usage: {name} YYYY-MM YYYY-MM [question]")
+        return None
+    return parts[1], parts[2], parts[3] if len(parts) == 4 else default
+
+
+def run_multiagent_command(model: BaseChatModel, command: str) -> None:
+    request = parse_command(command, "/multiagent", DEFAULT_TEAM_QUESTION)
+    if request is None:
+        return
+
+    print("\n--- Multi-agent investigation (supervisor and specialists) ---")
+    try:
+        report = run_multiagent(
+            model, *request, emit=lambda line: print(line, flush=True)
+        )
+    except Exception as exc:
+        print(f"Investigation failed: {type(exc).__name__}: {exc}")
+        return
+
+    print("\n--- Verified delegation ---")
+    for item in report["delegations"]:
+        print(f"[{item['status']}] {item['specialist']}")
+    if not report["delegations"]:
+        print("No delegation")
+    print(f"Agent model calls: {report['model_calls']}")
+    print(f"[STATUS] {report['status'].upper()}")
+    for problem in report["problems"]:
+        print(f"[PROBLEM] {problem}")
+    if report["financial_check"]:
+        print("\n--- Financial check (calculated in Python) ---")
+        for line in report["financial_check"]:
+            print(f"- {line}")
+    if report["answer"]:
+        print(f"\nSupervisor: {report['answer']}")
+    print(f"\nLimitation: {report['limitation']}")
+
+
+def run_investigate_command(model: BaseChatModel, command: str) -> None:
+    request = parse_command(command, "/investigate", DEFAULT_QUESTION)
+    if request is None:
         return
 
     print("\n--- Agent-driven investigation (the LLM chooses each tool) ---")
     try:
         report = run_investigation(
-            model,
-            parts[1],
-            parts[2],
-            parts[3] if len(parts) == 4 else DEFAULT_QUESTION,
-            emit=lambda line: print(line, flush=True),
+            model, *request, emit=lambda line: print(line, flush=True)
         )
     except Exception as exc:
         print(f"Investigation failed: {type(exc).__name__}: {exc}")
@@ -140,6 +177,10 @@ def main() -> None:
 
         if question.startswith("/investigate"):
             run_investigate_command(model, question)
+            continue
+
+        if question.startswith("/multiagent"):
+            run_multiagent_command(model, question)
             continue
 
         if question.startswith("/costs "):

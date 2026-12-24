@@ -146,6 +146,31 @@ def _calculate_profitability(baseline: str, target: str) -> dict:
     }
 
 
+def _compare_customer_metrics(baseline: str, target: str) -> dict:
+    before, after = _get_kpis(baseline), _get_kpis(target)
+    if "error" in before or "error" in after:
+        return {"error": "month_not_found", "baseline": baseline, "target": target}
+
+    def change(name: str) -> float | None:
+        if before[name] is None or after[name] is None:
+            return None
+        return round(after[name] - before[name], 2)
+
+    def growth(name: str) -> float | None:
+        return round(100 * change(name) / before[name], 2) if before[name] else None
+
+    counts = ("signups", "activated", "paying", "mrr_usd")
+    rates = ("activation_rate_pct", "signup_to_paying_pct")
+    return {
+        "baseline": before,
+        "target": after,
+        "change": {name: change(name) for name in counts},
+        "growth_pct": {name: growth(name) for name in counts},
+        "change_percentage_points": {name: change(name) for name in rates},
+        "not_measured": ["retention", "churn", "customer_satisfaction"],
+    }
+
+
 @tool
 def get_monthly_kpis(month: str) -> str:
     """Get signups, activation, paying customers and MRR for a YYYY-MM month."""
@@ -176,6 +201,13 @@ def calculate_profitability(
     margins, or profit changes.
     """
     return json.dumps(_calculate_profitability(baseline, target))
+
+
+@tool
+def compare_customer_metrics(baseline: str, target: str) -> str:
+    """Compare MRR, signups, activation and conversion to paying customers between
+    two YYYY-MM months, including growth percentages and percentage-point changes."""
+    return json.dumps(_compare_customer_metrics(baseline, target))
 
 
 ALL_TOOLS = [

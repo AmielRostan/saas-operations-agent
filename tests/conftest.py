@@ -33,6 +33,37 @@ class ScriptedModel(GenericFakeChatModel):
         return RunnableLambda(next_plan)
 
 
+class ScriptedTeam(ScriptedModel):
+    """Give each agent its own script, so parallel specialists stay deterministic."""
+
+    members: dict = {}
+
+    def bind_tools(self, tools, **kwargs):
+        names = {getattr(tool, "name", None) for tool in tools}
+        if "detect_cost_anomaly" in names:
+            return self.members["cost"]
+        if "compare_customer_metrics" in names:
+            return self.members["revenue"]
+        return self.members["supervisor"]
+
+
+@pytest.fixture
+def scripted_team(scripted):
+    def build(plans, supervisor=(), revenue=(), cost=()):
+        return ScriptedTeam(
+            messages=iter([]),
+            plans=list(plans),
+            planner_prompts=[],
+            members={
+                "supervisor": scripted(*supervisor),
+                "revenue": scripted(*revenue),
+                "cost": scripted(*cost),
+            },
+        )
+
+    return build
+
+
 @pytest.fixture
 def scripted():
     """Build a model from replies: text, or a list of (tool, args) calls."""
