@@ -1,5 +1,7 @@
 """Interactive local Deep Agents assistant (Ollama tool calling required)."""
 
+import json
+
 from deepagents import create_deep_agent
 from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
@@ -9,6 +11,8 @@ from langchain.agents.middleware import (
 from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 
+from saas_ops.approval import ApprovalSession
+from saas_ops.approval_store import SETTINGS
 from saas_ops.llm import build_model
 from saas_ops.mcp_client import run_mcp_demo, run_mcp_question
 from saas_ops.multiagent import DEFAULT_QUESTION as DEFAULT_TEAM_QUESTION
@@ -220,6 +224,119 @@ def run_mcp_command(model: BaseChatModel, command: str) -> None:
     print(f"\nAgent: {report['answer']}")
 
 
+APPROVE_USAGE = """Usage:
+  /approve YYYY-MM YYYY-MM    the agent investigates and proposes one change
+  /approve demo               fixed proposal, without the LLM
+  /approve yes ID             approve exactly what was shown, and apply it
+  /approve no ID              reject it
+  /approve edit ID VALUE      change the value; this creates a new proposal to approve
+  /approve status             configuration and pending proposals
+  /approve audit              audit trail"""
+
+
+def print_checkpoint(session: ApprovalSession, thread: str, when: str) -> None:
+    """Show what LangGraph saved: where the graph is and whether it is waiting."""
+    state = session.snapshot(thread)
+    print(
+        f"[CHECKPOINT {when}] next={', '.join(state.next) or 'finished'} "
+        f"interrupts={len(state.interrupts)} status={state.values.get('status')}"
+    )
+
+
+def print_proposal(proposal: dict) -> None:
+    print(f"\n--- Proposal {proposal['proposal_id']} (revision {proposal['revision']}) ---")
+    print(f"Action: {proposal['action']} {proposal['setting']}")
+    print(f"Change: {json.dumps(proposal['before'])} -> {json.dumps(proposal['after'])}")
+    print(f"Reason ({proposal['proposed_by']}, unverified): {proposal['reason']}")
+    print(f"Fingerprint: {proposal['digest'][:16]}")
+    name = proposal["proposal_id"]
+    print("[APPROVAL REQUIRED] Nothing has been changed. Decide with:")
+    print(f"  /approve yes {name}   |   /approve no {name}   |   /approve edit {name} VALUE")
+
+
+def print_approval_status(session: ApprovalSession) -> None:
+    print("\n--- Synthetic configuration ---")
+    for name, value in session.store.config().items():
+        print(f"{name} = {json.dumps(value)}")
+    pending = session.pending()
+    for proposal in pending:
+        print_checkpoint(session, session.thread_of(proposal["proposal_id"]), "paused")
+        print_proposal(proposal)
+    if not pending:
+        print("No proposal is waiting for approval.")
+
+
+def print_audit(session: ApprovalSession) -> None:
+    print("\n--- Audit trail ---")
+    for item in session.store.audit():
+        change = f"{json.dumps(item['before'])} -> {json.dumps(item['after'])}"
+        print(
+            f"{item['seq']}. {item['at']} {item['event']} {item['proposal_id']} "
+            f"{item['action']} {item['setting']} {change} "
+            f"decision={item['decision']} execution={item['execution']}"
+            + (f" ({item['detail']})" if item["detail"] else "")
+        )
+    problems = session.store.audit_problems()
+    print(f"[AUDIT] {problems[0] if problems else 'Hash chain intact'}")
+
+
+def propose_change(session: ApprovalSession, baseline: str, target: str, demo: bool) -> None:
+    thread = session.start(baseline, target, demo)
+    state = session.snapshot(thread)
+    deltas = state.values.get("cost_deltas") or {}
+    if deltas:
+        shown = ", ".join(f"{name} {value:+,.2f}" for name, value in deltas.items())
+        print(f"\n[EVIDENCE] Cost changes in USD, from tools: {shown}")
+    print_checkpoint(session, thread, "paused" if state.interrupts else "finished")
+    for item in state.interrupts:
+        print_proposal(item.value)
+    if not state.interrupts:
+        print(f"[NO PROPOSAL] {state.values['detail']}")
+
+
+def decide_change(
+    session: ApprovalSession, word: str, proposal_id: str, text: str | None
+) -> None:
+    decision = {"yes": "approve", "no": "reject", "edit": "edit"}[word]
+    thread = session.thread_of(proposal_id)
+    new_value = None
+    if thread:
+        print_checkpoint(session, thread, "before")
+        if decision == "edit":
+            setting = session.store.get(proposal_id)["setting"]
+            new_value = SETTINGS[setting].parse(text)
+    result = session.decide(proposal_id, decision, new_value)
+    if thread:
+        print_checkpoint(session, thread, "after")
+    detail = f": {result['detail']}" if result["detail"] else ""
+    print(f"[{result['outcome'].upper()}]{detail}")
+    stored = session.store.get(proposal_id)
+    if stored:
+        value = session.store.config()[stored["setting"]]
+        print(f"[CONFIG] {stored['setting']} = {json.dumps(value)}")
+    if result["outcome"] == "edited":
+        for item in session.snapshot(thread).interrupts:
+            print_proposal(item.value)
+
+
+def run_approve_command(session: ApprovalSession, command: str) -> None:
+    match command.split():
+        case ["/approve", "status"]:
+            print_approval_status(session)
+        case ["/approve", "audit"]:
+            print_audit(session)
+        case ["/approve", "demo"]:
+            propose_change(session, "2026-11", "2026-12", demo=True)
+        case ["/approve", ("yes" | "no") as word, proposal_id]:
+            decide_change(session, word, proposal_id, None)
+        case ["/approve", "edit", proposal_id, value]:
+            decide_change(session, "edit", proposal_id, value)
+        case ["/approve", baseline, target] if baseline[:1].isdigit():
+            propose_change(session, baseline, target, demo=False)
+        case _:
+            print(APPROVE_USAGE)
+
+
 def main() -> None:
     model = build_model()
     agent = build_agent(model)
@@ -228,6 +345,8 @@ def main() -> None:
         # Safety net only; ModelCallLimitMiddleware is the real bound.
         "recursion_limit": 150,
     }
+
+    approvals = None
 
     print("SaaS Operations Agent — synthetic metrics, read-only tools (q to quit)")
     while True:
@@ -247,6 +366,17 @@ def main() -> None:
 
         if question.startswith("/multiagent"):
             run_multiagent_command(model, question)
+            continue
+
+        if question.startswith("/approve"):
+            try:
+                # One session, so that a paused proposal survives other commands.
+                approvals = approvals or ApprovalSession(
+                    model, emit=lambda line: print(line, flush=True)
+                )
+                run_approve_command(approvals, question)
+            except Exception as exc:
+                print(f"Approval workflow failed: {type(exc).__name__}: {exc}")
             continue
 
         if question.startswith("/mcp"):

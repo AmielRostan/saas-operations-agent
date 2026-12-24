@@ -4,7 +4,7 @@ A local agentic AI demo that investigates **synthetic SaaS operating metrics** u
 
 **Dataset:** six synthetic months (July–December 2026). No company or customer data.
 
-## Five modes
+## Six modes
 
 | Mode | Who chooses the next tool? | Who decides it is finished? |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ A local agentic AI demo that investigates **synthetic SaaS operating metrics** u
 | `/investigate A B [question]` | The LLM, after each observation | Python, from tool results |
 | `/multiagent A B [question]` | A supervisor LLM delegates; each specialist LLM chooses its own tools | Python, from the specialists' tool results |
 | `/mcp [question]` | Nothing to choose without a question (fixed demo); otherwise the LLM, using tools discovered over MCP | Python, with the same answer checks |
+| `/approve A B` | The LLM investigates and proposes one change | A person approves, rejects or edits it; Python enforces that decision |
 | Free chat | The LLM, guided by a skill when one applies | The LLM reports status with `write_todos`; Python validates it and checks skill-guided answers |
 
 `/costs` is a **controlled workflow**. Its anomaly branch reacts to data, but the rule is ordinary code, so it is not presented as ReAct. It is predictable and needs no LLM.
@@ -35,6 +36,9 @@ agent.py (CLI)
   +-- /multiagent ---> multiagent.py  supervisor -> Revenue / Cost specialists (see below)
   |
   +-- /mcp ----------> mcp_client.py ==JSON-RPC over stdio==> mcp_server.py (separate process)
+  |
+  +-- /approve ------> approval.py    LLM proposal -> interrupt() -> human decision (see below)
+  |                       +-- approval_store.py --> synthetic configuration (separate SQLite file)
   |
   +-- chat ----------> Deep Agents + write_todos + the same guard + session memory
   |                       +-- skills.py --> skills/financial-analysis/SKILL.md (on demand)
@@ -221,6 +225,55 @@ The model works the same way in both cases: it sees a name, a description and a 
 
 To use the server from another MCP client, configure the command `python -m saas_ops.mcp_server`, using the Python of this project's virtual environment and this folder as the working directory.
 
+### Human in the loop
+
+`/approve` lets the agent *propose* one configuration change, but only a person can authorize it. The settings are synthetic: they live in their own SQLite file and control nothing real.
+
+```text
+investigate -> propose -> await_approval -> apply_decision -> execute -> end
+   (LLM)        (LLM)      interrupt()          |    ^
+                           graph is saved       |    +-- needs approved status in the store
+                           in a checkpoint      +-- reject / stale: end, nothing changed
+                                ^               +-- edit: new proposal, new approval
+                                +---------------+-- invalid decision: still waiting
+```
+
+`interrupt()` stops the graph and saves it in a checkpoint. The CLI returns to its prompt and other commands still work. The graph continues only when `/approve yes`, `no` or `edit` sends `Command(resume=...)`. `[CHECKPOINT]` lines show the saved state:
+
+```text
+You: /approve demo
+[CHECKPOINT paused] next=await_approval interrupts=1 status=pending
+--- Proposal P-3f9c2a71 (revision 1) ---
+Action: set_config ai_inference.max_output_tokens
+Change: 2048 -> 1024
+[APPROVAL REQUIRED] Nothing has been changed. Decide with: ...
+
+You: /approve yes P-3f9c2a71
+[CHECKPOINT before] next=await_approval interrupts=1 status=pending
+[CHECKPOINT after] next=finished interrupts=0 status=executed
+[EXECUTED]
+[CONFIG] ai_inference.max_output_tokens = 1024
+```
+
+| The LLM decides | Python enforces |
+| --- | --- |
+| Which tools to call while investigating | Limits, evidence and figures, as in `/investigate` |
+| Which setting to change, to what value, and why | Six allowlisted settings and their valid values; the category's costs must have risen; the new value must reduce usage; no invented savings |
+| Nothing after the pause | Who may decide, what was approved, execution and audit |
+
+No agent has a tool that approves a proposal or writes configuration.
+
+**States.** `pending -> approved -> executed | failed`, or `pending -> rejected | superseded | stale`. Each change of state is a database transaction in `approval_store.py`.
+
+**Why the store enforces the rules, not only the graph.** LangGraph ignores a second resume of a finished graph, but resuming from an *older* checkpoint does run the next node again. The store therefore checks every decision and execution itself:
+
+- **Bound to the exact change.** A decision carries the proposal ID and a SHA-256 fingerprint of the ID, action, setting, old value, new value and configuration version. Anything else is refused, including a bare "yes".
+- **Stale.** If the setting changed after the proposal, the approval is refused, even if the value was changed back.
+- **Edits.** An edit closes the proposal and creates a new one with its own ID and fingerprint. The old approval does not count.
+- **At most once.** Repeated, simultaneous or replayed approvals apply the change once. A failed execution is rolled back and needs a new proposal.
+
+**Audit.** Every proposal, decision, refusal and execution is recorded with the proposal ID, action, values before and after, human decision, execution status and UTC time. Triggers block changes to the records, and a hash chain reveals altered, inserted or removed ones. `/approve audit` shows the records and checks the chain.
+
 ### Financial accuracy
 
 - All arithmetic happens in Python tools.
@@ -245,6 +298,7 @@ python agent.py
 | `OLLAMA_MODEL` | `qwen2.5:7b` | Any Ollama model with tool calling |
 | `OLLAMA_NUM_CTX` | `16384` | Context window; lower it if GPU memory is short |
 | `SAAS_DB_PATH` | `data/saas_demo.sqlite3` | Database location |
+| `SAAS_CONFIG_PATH` | `data/config_demo.sqlite3` | Synthetic configuration that `/approve` can change |
 
 ## Usage
 
@@ -260,6 +314,18 @@ python agent.py
 Why did our costs rise from November to December 2026?
 ```
 
+```text
+/approve 2026-11 2026-12       # the agent investigates and proposes one change
+/approve demo                  # fixed proposal, without the LLM
+/approve yes ID                # approve exactly what was shown, and apply it
+/approve no ID                 # reject it
+/approve edit ID VALUE         # change the value; needs a new approval
+/approve status                # configuration and pending proposals
+/approve audit                 # audit trail
+```
+
+The configuration keeps its values between sessions. `python -m saas_ops.approval_store` resets it and **erases its audit trail**.
+
 From November to December, costs rose by **$792**, including **$710** from AI inference. The data does **not** show why AI inference costs rose.
 
 ## Tests and evaluation
@@ -268,7 +334,7 @@ From November to December, costs rose by **$792**, including **$710** from AI in
 python -m pytest -q
 ```
 
-The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, skill loading and scope, MCP communication with a real server process, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
+The test suite is deterministic and does not need Ollama. A scripted model replays tool calls through the real agent graph, covering workflow branches, missing months, plan validation, guard limits, delegation, context isolation, skill loading and scope, MCP communication with a real server process, approval interrupts, stale and replayed approvals, audit integrity, financial claims and failure reporting. It verifies the control logic, **not** the quality of an LLM's decisions.
 
 The optional evaluation measures those decisions with the real model:
 
@@ -277,15 +343,16 @@ python -m saas_ops.evaluate                          # every /investigate case o
 python -m saas_ops.evaluate --multiagent             # every /multiagent case once
 python -m saas_ops.evaluate --skills                 # skill use in free chat
 python -m saas_ops.evaluate --mcp                    # tool choice and answers over MCP
+python -m saas_ops.evaluate --approval               # LLM proposals; the script plays the human
 python -m saas_ops.evaluate --runs 3                 # pass rates over 3 runs
 python -m saas_ops.evaluate --case hosting_increase  # one case
 ```
 
-For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. For `--skills`, three questions need the skill and three do not, so an agent that always loads it, or never does, fails. For `--mcp`, it checks the chosen tool and the answer, including one question that needs no tool. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool, picks the wrong specialists makes the wrong skill choice or gives a wrong answer over MCP.
+For `/investigate`, it reports whether each investigation completed, used the expected tools, needed reminders, and followed up on the observed category. Two cases have different correct categories, so always inspecting the same one fails. For `/multiagent`, it checks that the supervisor used exactly the specialists each question needs, including none for a simple lookup. Two cases ask whether revenue growth covered AI costs, once when it did not and once when it did. For `--skills`, three questions need the skill and three do not, so an agent that always loads it, or never does, fails. For `--mcp`, it checks the chosen tool and the answer, including one question that needs no tool. For `--approval`, it checks that the proposal targets the category that grew the most, that nothing changes during the pause, and that approving, rejecting and editing give the right configuration. The evaluation uses a temporary database and exits with an error if a run is incomplete, misses an expected tool, picks the wrong specialists, makes the wrong skill choice, gives a wrong answer over MCP or breaks an approval check.
 
 ## Limitations
 
-- Results depend on the model. The evaluation has three `/investigate`, six `/multiagent`, six skill and five MCP cases, so it is a smoke test rather than a benchmark.
+- Results depend on the model. The evaluation has three `/investigate`, six `/multiagent`, six skill, five MCP and three approval cases, so it is a smoke test rather than a benchmark.
 - The figure check confirms that a number exists in the evidence, not that it is described correctly. Bare integers below 100 are not checked.
 - Causal wording is discouraged by the prompt and countered by the fixed limitation, but it is not validated. Read explanations as hypotheses.
 - In free chat, `qwen2.5:7b` often does the work but never updates `write_todos`, even after two reminders. The CLI then prints `[PLANNING FAILED]` above an answer that may be correct. Use `/investigate` when a verified plan matters.
@@ -296,6 +363,10 @@ For `/investigate`, it reports whether each investigation completed, used the ex
 - A correct conclusion may still appear under "Hypotheses" even though the evidence confirms it.
 - `/mcp` starts a new server process for every command, which adds about two seconds. It has no conversation memory and does not load the skill.
 - MCP standardizes how tools are reached, not how well they are used. The local model can still choose the wrong tool, and the answer checks still matter.
+- `/approve` keeps its checkpoints in memory. A proposal that is still waiting when you exit can no longer be approved; ask for a new one. Configuration and audit records are saved.
+- `/approve` does not identify the person at the keyboard. A real system would need authentication and separate roles.
+- The reason for a proposal is the model's own text and is labeled unverified. The data cannot show whether a change would really save money.
+- The audit trail reveals tampering but cannot prevent it: someone who can write to the file could rebuild the whole chain or cut records off its end.
 - Financial conclusions are checked in `/multiagent`, `/mcp` and skill-guided chat answers. `/investigate` checks only figures.
 - All agents use the same local model, so specialization comes from prompts, tools and context. On one GPU, parallel delegation saves little time.
 - Session memory is in-process and is lost on exit. The slash commands do not share it.

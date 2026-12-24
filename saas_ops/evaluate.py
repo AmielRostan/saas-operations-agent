@@ -1,6 +1,6 @@
 """Optional evaluation of LLM-driven behavior. Requires a running Ollama.
 
-Usage: python -m saas_ops.evaluate [--multiagent | --skills | --mcp] [--runs N] [--case NAME]
+Usage: python -m saas_ops.evaluate [--multiagent | --skills | --mcp | --approval] [--runs N] [--case NAME]
 """
 
 import argparse
@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from saas_ops.approval import ApprovalSession
+from saas_ops.approval_store import SETTINGS, reset_store
 from saas_ops.db import seed_db
 from saas_ops.llm import build_model
 from saas_ops.mcp_client import run_mcp_question
@@ -154,6 +156,65 @@ def score_mcp(case: dict, report: dict) -> dict[str, bool]:
     }
 
 
+# The LLM investigates and proposes; the evaluation plays the human. AI inference grew by
+# far the most in every case, so a proposal for another category fails.
+APPROVAL_CASES = {
+    "approve": {"question": "approve", "final": "executed"},
+    "reject": {"question": "reject", "final": "rejected"},
+    "edit_then_approve": {"question": "edit", "final": "executed"},
+}
+
+
+def run_approval_case(model, decision: str) -> dict:
+    store = reset_store()
+    before = store.config()
+    session = ApprovalSession(model, store)
+    thread = session.start("2026-11", "2026-12")
+    pending = session.pending()
+    paused = session.snapshot(thread).next == ("await_approval",)
+    report = {
+        "proposal": pending[0] if pending else None,
+        "paused": paused and store.config() == before,
+        "problems": [],
+    }
+    if not pending:
+        return {**report, "problems": [session.snapshot(thread).values["detail"]]}
+
+    proposal = pending[0]
+    if decision == "edit":
+        setting = SETTINGS[proposal["setting"]]
+        choices = setting.options or setting.limits
+        used = (proposal["before"], proposal["after"])
+        other = next((value for value in choices if value not in used), None)
+        if other is not None:
+            session.decide(proposal["proposal_id"], "edit", other)
+            report["paused"] = report["paused"] and store.config() == before
+            proposal = session.pending()[0]
+        decision = "approve"  # An on/off setting has no third value to choose.
+    result = session.decide(proposal["proposal_id"], decision)
+    expected = dict(before)
+    if decision == "approve":
+        expected[proposal["setting"]] = proposal["after"]
+    return {
+        **report,
+        "outcome": result["outcome"],
+        "right_config": store.config() == expected,
+        "audit_intact": not store.audit_problems(),
+    }
+
+
+def score_approval(case: dict, report: dict) -> dict[str, bool]:
+    proposal = report["proposal"]
+    return {
+        "completed": report.get("outcome") == case["final"],
+        "right_category": proposal is not None
+        and SETTINGS[proposal["setting"]].category == "ai_inference",
+        "paused_unchanged": report["paused"],
+        "right_config": report.get("right_config", False),
+        "audit_intact": report.get("audit_intact", False),
+    }
+
+
 def run_skill_case(model, question: str) -> dict:
     """Ask the free-chat agent, which has to discover the skill by itself."""
     from agent import build_agent
@@ -191,6 +252,9 @@ def score_multiagent(case: dict, report: dict) -> dict[str, bool]:
 
 
 def describe_tools(report: dict) -> str:
+    if "paused" in report:
+        p = report["proposal"]
+        return f"{p['setting']}: {p['before']} -> {p['after']} ({p['reason']})" if p else "-"
     if "loaded" in report:
         used = " -> ".join(report["skill_tools"]) or "-"
         return f"{used} (skills loaded: {', '.join(report['loaded']) or 'none'})"
@@ -233,6 +297,9 @@ def main() -> int:
         "--skills", action="store_true", help="evaluate skill use in free chat instead"
     )
     mode.add_argument("--mcp", action="store_true", help="evaluate /mcp instead")
+    mode.add_argument(
+        "--approval", action="store_true", help="evaluate /approve instead"
+    )
     args = parser.parse_args()
     cases, run_case, score_case = (
         (MULTIAGENT_CASES, run_multiagent, score_multiagent)
@@ -241,6 +308,8 @@ def main() -> int:
         if args.skills
         else (MCP_CASES, run_mcp_question, score_mcp)
         if args.mcp
+        else (APPROVAL_CASES, run_approval_case, score_approval)
+        if args.approval
         else (CASES, run_investigation, score)
     )
     if args.case and args.case not in cases:
@@ -254,6 +323,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as folder:
         # Never touch the user's demo database.
         os.environ["SAAS_DB_PATH"] = str(seed_db(Path(folder) / "eval.sqlite3"))
+        os.environ["SAAS_CONFIG_PATH"] = str(Path(folder) / "config.sqlite3")
         for name in [args.case] if args.case else cases:
             case = cases[name]
             for run in range(1, args.runs + 1):
@@ -276,6 +346,8 @@ def main() -> int:
     required = totals["completed"] + totals.get("expected_tools", [])
     required += totals.get("right_specialists", []) + totals.get("right_loading", [])
     required += totals.get("right_answer", [])
+    for check in ("right_category", "paused_unchanged", "right_config", "audit_intact"):
+        required += totals.get(check, [])
     return int(not all(required))
 
 
